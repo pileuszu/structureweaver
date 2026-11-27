@@ -2,12 +2,20 @@
 use crate::{
     domain::{Analysis, Document},
     llama::{ChatMessage, ChatRole, LlamaClient, LlamaConfig},
+    panel_icons::{self, Icon},
 };
-use eframe::egui::{self, Color32, RichText, Vec2};
+use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
 use serde_json::{Value, json};
-use std::{sync::mpsc, thread, time::Duration};
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
-const MUTED: Color32 = Color32::from_rgb(110, 110, 110);
+const TEXT: Color32 = Color32::from_rgb(52, 68, 95);
+const MUTED: Color32 = Color32::from_rgb(91, 107, 130);
+const BORDER: Color32 = Color32::from_rgb(220, 227, 237);
+const OUTGOING: Color32 = Color32::from_rgb(35, 39, 46);
 const ACCENT: Color32 = Color32::from_rgb(0, 122, 86);
 const WARM: Color32 = Color32::from_rgb(157, 101, 0);
 const CONTEXT_LIMIT: usize = 24_000;
@@ -22,6 +30,8 @@ pub struct ChatPanel {
     partial_context: bool,
     pending: Option<mpsc::Receiver<Result<String, String>>>,
     request_config: Option<(String, String)>,
+    copied: Option<(usize, Instant)>,
+    focus_composer: bool,
 }
 
 impl ChatPanel {
@@ -48,173 +58,257 @@ impl ChatPanel {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
+        if let Some((_, copied_at)) = self.copied {
+            let elapsed = copied_at.elapsed();
+            if elapsed >= Duration::from_millis(1600) {
+                self.copied = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(1600) - elapsed);
+            }
+        }
+        let expanded_width = if ctx.screen_rect().width() >= 1200.0 {
+            360.0
+        } else {
+            320.0
+        };
         egui::SidePanel::right("agent-chat")
             .resizable(false)
-            .exact_width(if self.collapsed { 36.0 } else { 320.0 })
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::WHITE)
-                    .inner_margin(if self.collapsed { 4.0 } else { 16.0 }),
-            )
-            .show(ctx, |ui| {
-                if self.collapsed {
-                    if crate::panel_icons::panel_button(ui, true, true).clicked() {
-                        self.collapsed = false;
+            .exact_width(expanded_width)
+            .frame(egui::Frame::NONE.fill(Color32::WHITE))
+            .show_animated(ctx, !self.collapsed, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                panel_icons::panel_header(ui, |ui| {
+                    if panel_icons::panel_button(ui, true, self.collapsed).clicked() {
+                        self.collapsed = !self.collapsed;
                     }
+                    if !self.collapsed {
+                        panel_icons::title(ui, Icon::Chat, "에이전트 대화");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if panel_icons::icon_button(ui, Icon::Plus, "새 대화").clicked() {
+                                self.reset();
+                                self.focus_composer = true;
+                            }
+                        });
+                    }
+                });
+                if self.collapsed {
                     return;
                 }
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("에이전트")
-                            .size(11.5)
-                            .family(egui::FontFamily::Name("Pretendard SemiBold".into()))
-                            .color(MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if crate::panel_icons::panel_button(ui, true, false).clicked() {
-                            self.collapsed = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("새 대화").size(11.5)).frame(false),
-                            )
-                            .on_hover_text("현재 대화를 비웁니다.")
-                            .clicked()
-                        {
-                            self.reset();
-                        }
-                    });
-                });
+
                 if let Some(document) = document {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&document.name)
-                                .size(13.5)
-                                .family(egui::FontFamily::Name("Pretendard SemiBold".into())),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&document.name);
-                    ui.label(
-                        RichText::new("현재 문서와 분석 결과를 참고합니다.")
-                            .size(11.5)
-                            .color(MUTED),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("파일을 추가하면 문서에 대해 질문할 수 있어요.")
-                            .size(11.5)
-                            .color(MUTED),
-                    );
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                let body_height = (ui.available_height() - 140.0).max(60.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("agent-messages")
-                    .max_height(body_height)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if self.messages.is_empty() {
-                            ui.add_space(12.0);
-                            ui.label(
-                                RichText::new("시트 구조나 테이블 관계를 물어보세요.")
-                                    .size(13.0)
-                                    .color(MUTED),
-                            );
-                        }
-                        for message in &self.messages {
-                            ui.add_space(12.0);
-                            ui.label(
-                                RichText::new(if message.role == ChatRole::User {
-                                    "나"
-                                } else {
-                                    "에이전트"
-                                })
-                                .size(11.5)
-                                .strong()
-                                .color(
-                                    if message.role == ChatRole::User {
-                                        MUTED
-                                    } else {
-                                        ACCENT
-                                    },
-                                ),
-                            );
-                            ui.add(egui::Label::new(&message.content).wrap().selectable(true));
-                        }
-                        if self.pending.is_some() {
-                            ui.add_space(12.0);
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new("답변을 작성하고 있어요…")
-                                        .size(12.0)
-                                        .color(MUTED),
-                                );
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+                                panel_icons::paint_icon(ui.painter(), rect, Icon::File, MUTED);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&document.name)
+                                            .size(13.5)
+                                            .family(egui::FontFamily::Name(
+                                                "Pretendard SemiBold".into(),
+                                            ))
+                                            .color(TEXT),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&document.name);
                             });
-                        }
-                        if self.partial_context {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("문서가 커서 일부 내용만 참고했습니다.")
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
-                        }
-                        if let Some(error) = &self.error {
-                            ui.add_space(10.0);
-                            ui.add(
-                                egui::Label::new(RichText::new(error).size(12.0).color(WARM))
-                                    .wrap(),
-                            );
-                        }
-                    });
-                ui.separator();
-                let input = ui.add_sized(
-                    Vec2::new(ui.available_width(), 68.0),
-                    egui::TextEdit::multiline(&mut self.draft)
-                        .hint_text("메시지를 입력하세요")
-                        .char_limit(2_000)
-                        .desired_width(f32::INFINITY),
-                );
-                let shortcut = input.has_focus()
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-                let can_send = self.pending.is_none()
-                    && !model.trim().is_empty()
-                    && !self.draft.trim().is_empty();
-                let mut send = shortcut && can_send;
-                let mut retry = false;
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(can_send, egui::Button::new("보내기"))
-                        .clicked()
-                    {
-                        send = true;
-                    }
-                    if self.error.is_some()
-                        && self
-                            .messages
-                            .last()
-                            .is_some_and(|m| m.role == ChatRole::User)
-                    {
-                        retry = ui
-                            .add_enabled(
-                                self.pending.is_none() && !model.trim().is_empty(),
-                                egui::Button::new("다시 시도"),
-                            )
-                            .clicked();
-                    }
-                    ui.label(RichText::new("⌘↵ 전송").size(11.5).color(MUTED));
-                });
-                if model.trim().is_empty() {
-                    ui.label(
-                        RichText::new("왼쪽 하단 설정에서 모델을 선택하세요.")
-                            .size(11.5)
-                            .color(MUTED),
-                    );
+                        });
                 }
+
+                // The input grows upward while messages keep the remaining space.
+                let input_width = (ui.available_width() - 30.0).max(80.0);
+                let input_rows = ui
+                    .painter()
+                    .layout(
+                        self.draft.clone(),
+                        FontId::proportional(13.0),
+                        TEXT,
+                        input_width,
+                    )
+                    .rows
+                    .len()
+                    .clamp(1, 5);
+                let input_height = input_rows as f32 * 20.0;
+                let composer_height = input_height + 64.0;
+                let body_height = (ui.available_height() - composer_height).max(60.0);
+                let mut retry = false;
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt("agent-messages")
+                            .max_height((body_height - 16.0).max(1.0))
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.messages.is_empty() {
+                                    ui.add_space(42.0);
+                                    ui.vertical_centered(|ui| {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(28.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        panel_icons::paint_icon(
+                                            ui.painter(),
+                                            rect,
+                                            Icon::Chat,
+                                            MUTED,
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("문서와 대화하세요")
+                                                .size(14.0)
+                                                .family(egui::FontFamily::Name(
+                                                    "Pretendard SemiBold".into(),
+                                                ))
+                                                .color(TEXT),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(if document.is_some() {
+                                                    "시트 구조나 테이블 관계를 물어보세요."
+                                                } else {
+                                                    "파일을 추가해 문서에 대해 질문해 보세요."
+                                                })
+                                                .size(13.0)
+                                                .line_height(Some(20.0))
+                                                .color(MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                }
+                                for (index, message) in self.messages.iter().enumerate() {
+                                    let copied = self
+                                        .copied
+                                        .is_some_and(|(copied_index, _)| copied_index == index);
+                                    if message_view(ui, message, copied) {
+                                        ui.ctx().copy_text(message.content.clone());
+                                        self.copied = Some((index, Instant::now()));
+                                    }
+                                    ui.add_space(12.0);
+                                }
+                                if self.pending.is_some() {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("답변을 작성하고 있어요…")
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        );
+                                    });
+                                }
+                                if self.partial_context {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("문서가 커서 일부 내용만 참고했습니다.")
+                                            .size(11.5)
+                                            .color(MUTED),
+                                    );
+                                }
+                                if let Some(error) = &self.error {
+                                    ui.add_space(10.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(error).size(12.0).color(WARM),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if self
+                                        .messages
+                                        .last()
+                                        .is_some_and(|m| m.role == ChatRole::User)
+                                    {
+                                        retry = ui
+                                            .add_enabled(
+                                                self.pending.is_none() && !model.trim().is_empty(),
+                                                egui::Button::new("다시 시도"),
+                                            )
+                                            .clicked();
+                                    }
+                                }
+                            });
+                    });
+
+                let mut send = false;
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(4, 6))
+                    .show(ui, |ui| {
+                        let composer_id = ui.make_persistent_id("agent-composer");
+                        let focused = ui.memory(|memory| memory.has_focus(composer_id));
+                        egui::Frame::NONE
+                            .fill(Color32::WHITE)
+                            .stroke(Stroke::new(1.0_f32, if focused { ACCENT } else { BORDER }))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                let input = egui::ScrollArea::vertical()
+                                    .id_salt("agent-composer-scroll")
+                                    .max_height(input_height)
+                                    .min_scrolled_height(input_height)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.draft)
+                                                .id(composer_id)
+                                                .frame(false)
+                                                .margin(0.0)
+                                                .font(FontId::proportional(13.0))
+                                                .text_color(TEXT)
+                                                .hint_text("메시지를 입력하세요")
+                                                .char_limit(2_000)
+                                                .desired_rows(1)
+                                                .desired_width(f32::INFINITY),
+                                        )
+                                    })
+                                    .inner;
+                                if self.focus_composer {
+                                    input.request_focus();
+                                    self.focus_composer = false;
+                                }
+                                let shortcut = input.has_focus()
+                                    && ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                                    });
+                                let can_send = self.pending.is_none()
+                                    && !model.trim().is_empty()
+                                    && !self.draft.trim().is_empty();
+                                send = shortcut && can_send;
+                                ui.horizontal(|ui| {
+                                    let model_width = (ui.available_width() - 36.0).max(1.0);
+                                    let model_name = if model.trim().is_empty() {
+                                        "모델 미선택"
+                                    } else {
+                                        model.rsplit('/').next().unwrap_or(model)
+                                    };
+                                    ui.add_sized(
+                                        [model_width, 28.0],
+                                        egui::Label::new(
+                                            RichText::new(model_name).size(12.0).color(MUTED),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(
+                                        if model.trim().is_empty() {
+                                            "왼쪽 하단 설정에서 모델을 선택하세요."
+                                        } else {
+                                            model
+                                        },
+                                    );
+                                    if send_button(ui, can_send).clicked() {
+                                        send = true;
+                                    }
+                                });
+                            });
+                    });
                 if send {
                     let content = std::mem::take(&mut self.draft).trim().to_owned();
                     self.messages.push(ChatMessage {
@@ -224,12 +318,32 @@ impl ChatPanel {
                     // Keep the visible conversation bounded as well as each model request.
                     if self.messages.len() > 100 {
                         self.messages.drain(..self.messages.len() - 100);
+                        self.copied = None;
                     }
                 }
                 if send || retry {
                     self.request(ctx, endpoint, model, document, analysis);
                 }
             });
+        if self.collapsed {
+            let position = ctx.available_rect().right_top() + Vec2::new(-38.0, 6.0);
+            egui::Area::new(egui::Id::new("agent-chat-restore"))
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .fixed_pos(position)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .corner_radius(6.0)
+                        .inner_margin(3.0)
+                        .show(ui, |ui| {
+                            if panel_icons::panel_button(ui, true, true).clicked() {
+                                self.collapsed = false;
+                            }
+                        });
+                });
+        }
     }
 
     fn sync_document(&mut self, id: Option<&str>) {
@@ -247,6 +361,7 @@ impl ChatPanel {
         self.draft.clear();
         self.error = None;
         self.partial_context = false;
+        self.copied = None;
     }
 
     fn poll(&mut self) {
@@ -307,6 +422,103 @@ impl ChatPanel {
             ctx.request_repaint();
         });
     }
+}
+
+fn message_view(ui: &mut egui::Ui, message: &ChatMessage, copied: bool) -> bool {
+    let outgoing = message.role == ChatRole::User;
+    let row_layout = if outgoing {
+        egui::Layout::right_to_left(egui::Align::Center)
+    } else {
+        egui::Layout::left_to_right(egui::Align::Center)
+    };
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 20.0), row_layout, |ui| {
+        ui.set_min_height(20.0);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if outgoing {
+            ui.label(RichText::new("나").size(11.5).color(MUTED));
+        }
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(dot.center(), 2.5, if outgoing { MUTED } else { ACCENT });
+        if !outgoing {
+            ui.label(RichText::new("에이전트").size(11.5).color(MUTED));
+        }
+    });
+    ui.add_space(2.0);
+    let text = RichText::new(&message.content)
+        .size(13.0)
+        .line_height(Some(20.0))
+        .color(if outgoing { Color32::WHITE } else { TEXT });
+    if outgoing {
+        let content_width = (ui.available_width() * 0.88 - 26.0).max(30.0);
+        let galley = egui::WidgetText::RichText(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Wrap),
+            content_width,
+            FontId::proportional(13.0),
+        );
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), galley.size().y + 18.0),
+            egui::Layout::right_to_left(egui::Align::Min),
+            |ui| {
+                egui::Frame::NONE
+                    .fill(OUTGOING)
+                    .corner_radius(15.0)
+                    .inner_margin(egui::Margin::symmetric(13, 9))
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(galley).selectable(true));
+                    });
+            },
+        );
+    } else {
+        ui.add(egui::Label::new(text).wrap().selectable(true));
+    }
+    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 28.0), row_layout, |ui| {
+        ui.set_min_height(28.0);
+        let response = panel_icons::icon_button(
+            ui,
+            if copied { Icon::Check } else { Icon::Copy },
+            if copied {
+                "복사됨"
+            } else {
+                "메시지 복사"
+            },
+        );
+        if copied {
+            ui.label(RichText::new("복사됨").size(11.5).color(MUTED));
+        }
+        response.clicked()
+    })
+    .inner
+}
+
+fn send_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "메시지 보내기")
+        });
+        let fill = if !enabled {
+            BORDER
+        } else if response.hovered() {
+            ACCENT
+        } else {
+            TEXT
+        };
+        ui.painter().circle_filled(rect.center(), 14.0, fill);
+        panel_icons::paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+            Icon::Send,
+            Color32::WHITE,
+        );
+        if response.has_focus() {
+            ui.painter()
+                .circle_stroke(rect.center(), 16.0, Stroke::new(2.0_f32, ACCENT));
+        }
+        response.on_hover_text("보내기 · ⌘↵")
+    })
+    .inner
 }
 
 fn recent_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {

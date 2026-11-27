@@ -54,6 +54,7 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$binary" "$bundle/Contents/MacOS/structureweaver"
 mkdir -p "$bundle/Contents/Resources/licenses"
 cp assets/fonts/OFL.txt "$bundle/Contents/Resources/licenses/Pretendard-OFL.txt"
+cp assets/icons/lucide/LICENSE "$bundle/Contents/Resources/licenses/Lucide-LICENSE.txt"
 if [ -f design/brand@2x.png ]; then
   iconset="$stage/StructureWeaver.iconset"
   mkdir -p "$iconset"

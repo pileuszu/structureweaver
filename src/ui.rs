@@ -4,6 +4,7 @@ use crate::{
     domain::*,
     export, ingest,
     llama::{LlamaClient, LlamaConfig},
+    panel_icons::{self, Icon},
 };
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, Vec2};
 use std::{
@@ -18,16 +19,16 @@ use std::{
 };
 
 // Editor-style light tokens, adapted from the requested FigCraft visual reference.
-const BG: Color32 = Color32::from_rgb(245, 245, 245);
+const BG: Color32 = Color32::from_rgb(247, 249, 252);
 const PANEL: Color32 = Color32::WHITE;
-const PANEL_ALT: Color32 = Color32::from_rgb(245, 245, 245);
-const BORDER: Color32 = Color32::from_rgb(230, 230, 230);
-const BORDER_STRONG: Color32 = Color32::from_rgb(217, 217, 217);
-const TEXT: Color32 = Color32::from_rgb(30, 30, 30);
-const MUTED: Color32 = Color32::from_rgb(110, 110, 110);
+const PANEL_ALT: Color32 = Color32::from_rgb(247, 249, 252);
+const BORDER: Color32 = Color32::from_rgb(220, 227, 237);
+const BORDER_STRONG: Color32 = Color32::from_rgb(202, 212, 225);
+const TEXT: Color32 = Color32::from_rgb(52, 68, 95);
+const MUTED: Color32 = Color32::from_rgb(91, 107, 130);
 const ACCENT: Color32 = Color32::from_rgb(0, 122, 86);
-const BRAND: Color32 = Color32::from_rgb(2, 218, 150);
-const GREEN_INK: Color32 = Color32::from_rgb(7, 53, 42);
+const BRAND: Color32 = ACCENT;
+const GREEN_INK: Color32 = Color32::WHITE;
 const SELECTED: Color32 = Color32::from_rgb(224, 251, 241);
 const LAVENDER: Color32 = Color32::from_rgb(151, 71, 255);
 const WARM: Color32 = Color32::from_rgb(157, 101, 0);
@@ -153,10 +154,11 @@ impl Desktop {
         let mut style = (*cc.egui_ctx.style()).clone();
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.spacing.interact_size.y = 30.0;
+        style.spacing.interact_size.y = 28.0;
+        style.animation_time = 0.16;
         style
             .text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(14.0));
+            .insert(egui::TextStyle::Body, FontId::proportional(13.0));
         style
             .text_styles
             .insert(egui::TextStyle::Button, semibold_font(13.5));
@@ -198,6 +200,7 @@ impl Desktop {
             .entry(egui::FontFamily::Monospace)
             .or_default()
             .push("pretendard-regular".into());
+        panel_icons::install(&mut fonts);
         cc.egui_ctx.set_fonts(fonts.clone());
         Self {
             endpoint: "http://127.0.0.1:9931/v1".into(),
@@ -425,47 +428,64 @@ impl Desktop {
         egui::SidePanel::left("workspace")
             .resizable(false)
             .exact_width(236.0)
-            .frame(egui::Frame::NONE.fill(PANEL).inner_margin(16.0))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    eyebrow(ui, "설정", MUTED);
+            .frame(egui::Frame::NONE.fill(PANEL))
+            .show_animated(ctx, !self.workspace_collapsed, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                panel_icons::panel_header(ui, |ui| {
+                    panel_icons::title(ui, Icon::Settings, "설정");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if crate::panel_icons::panel_button(ui, false, false).clicked() {
+                        if panel_icons::panel_button(ui, false, false).clicked() {
                             self.workspace_collapsed = true;
                         }
                     });
                 });
-                ui.add_space(16.0);
-                for (section, label) in [
-                    (SettingsSection::Server, "서버 연결"),
-                    (SettingsSection::Model, "분석 모델"),
-                ] {
-                    let selected = self.settings_section == section;
-                    let (rect, response) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 42.0),
-                        egui::Sense::click(),
-                    );
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-                    });
-                    if response.hovered() || response.has_focus() {
-                        ui.painter().rect_filled(rect, 4.0, PANEL_ALT);
+                egui::Frame::NONE.inner_margin(12.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (section, label, icon) in [
+                        (SettingsSection::Server, "서버 연결", Icon::Server),
+                        (SettingsSection::Model, "분석 모델", Icon::Model),
+                    ] {
+                        let selected = self.settings_section == section;
+                        let (rect, response) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 38.0),
+                            egui::Sense::click(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                ui.is_enabled(),
+                                label,
+                            )
+                        });
+                        if response.hovered() || response.has_focus() {
+                            ui.painter().rect_filled(rect, 6.0, PANEL_ALT);
+                        }
+                        let color = if selected { ACCENT } else { TEXT };
+                        panel_icons::paint_icon(
+                            ui.painter(),
+                            egui::Rect::from_center_size(
+                                rect.left_center() + Vec2::new(17.0, 0.0),
+                                Vec2::splat(18.0),
+                            ),
+                            icon,
+                            color,
+                        );
+                        ui.painter().text(
+                            rect.left_center() + Vec2::new(34.0, 0.0),
+                            Align2::LEFT_CENTER,
+                            label,
+                            if selected {
+                                semibold_font(13.0)
+                            } else {
+                                FontId::proportional(13.0)
+                            },
+                            color,
+                        );
+                        if response.clicked() {
+                            self.settings_section = section;
+                        }
                     }
-                    ui.painter().text(
-                        rect.left_center() + Vec2::new(10.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        label,
-                        if selected {
-                            semibold_font(13.5)
-                        } else {
-                            FontId::proportional(13.5)
-                        },
-                        if selected { ACCENT } else { TEXT },
-                    );
-                    if response.clicked() {
-                        self.settings_section = section;
-                    }
-                }
+                });
             });
     }
 
@@ -600,18 +620,20 @@ impl Desktop {
         egui::SidePanel::left("workspace")
             .resizable(false)
             .exact_width(236.0)
-            .frame(egui::Frame::NONE.fill(PANEL).inner_margin(16.0))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().id_salt("workspace-scroll").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        eyebrow(ui, "파일", MUTED);
+            .frame(egui::Frame::NONE.fill(PANEL))
+            .show_animated(ctx, !self.workspace_collapsed, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                panel_icons::panel_header(ui, |ui| {
+                        panel_icons::title(ui, Icon::File, "파일");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if crate::panel_icons::panel_button(ui, false, false).clicked() {
                                 self.workspace_collapsed = true;
                             }
                         });
                     });
-                    ui.add_space(8.0);
+                egui::ScrollArea::vertical().id_salt("workspace-scroll").show(ui, |ui| {
+                egui::Frame::NONE.inner_margin(14.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                     if let Some(document) = &self.document {
                         card_frame().show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -624,11 +646,19 @@ impl Desktop {
                         });
                         ui.add_space(8.0);
                     }
-                    if ui.add_enabled(!self.busy,
-                        egui::Button::new(RichText::new("+  파일 추가하기").size(13.5).color(TEXT))
+                    let add_file = ui.add_enabled_ui(!self.busy, |ui| {
+                        let response = ui.add(egui::Button::new("")
                             .min_size(Vec2::new(ui.available_width(), 40.0))
-                            .fill(PANEL_ALT).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(5.0)
-                    ).clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Excel", &["xlsx", "xlsm"]).pick_file() {
+                            .fill(PANEL_ALT).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(6.0));
+                        response.widget_info(|| egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button, ui.is_enabled(), "파일 추가하기"));
+                        panel_icons::paint_icon(ui.painter(), egui::Rect::from_center_size(
+                            response.rect.left_center() + Vec2::new(20.0, 0.0), Vec2::splat(18.0)), Icon::FolderPlus, MUTED);
+                        ui.painter().text(response.rect.left_center() + Vec2::new(36.0, 0.0),
+                            Align2::LEFT_CENTER, "파일 추가하기", semibold_font(13.0), TEXT);
+                        response
+                    }).inner;
+                    if add_file.clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Excel", &["xlsx", "xlsm"]).pick_file() {
                         self.load(ctx, path);
                     }
                     ui.add_space(3.0);
@@ -650,8 +680,7 @@ impl Desktop {
                                     painter.rect_filled(rect, 0.0, PANEL_ALT);
                                 }
                                 let icon = rect.min + Vec2::new(16.0, 18.0);
-                                painter.rect_stroke(egui::Rect::from_center_size(icon, Vec2::new(12.0, 13.0)), 2.0, Stroke::new(1.0_f32, if selected { ACCENT } else { MUTED }), egui::StrokeKind::Inside);
-                                painter.line_segment([icon + Vec2::new(-4.0, -1.0), icon + Vec2::new(4.0, -1.0)], Stroke::new(1.0_f32, MUTED));
+                                panel_icons::paint_icon(painter, egui::Rect::from_center_size(icon, Vec2::splat(18.0)), Icon::Grid, if selected { ACCENT } else { MUTED });
                                 let sheet_font = if selected { semibold_font(13.5) } else { FontId::proportional(13.5) };
                                 painter.text(rect.min + Vec2::new(31.0, 18.0), Align2::LEFT_CENTER, fit_label(painter, &page.name, sheet_font.clone(), rect.width() - 40.0), sheet_font, if selected { TEXT } else { MUTED });
                                 if let Some(grid) = &page.grid {
@@ -687,11 +716,12 @@ impl Desktop {
                         }
                         ui.label(RichText::new("진행 중인 요청은 응답 또는 제한 시간까지 기다립니다.").size(11.5).color(MUTED));
                     } else if ui.add_enabled(!self.busy && self.document.is_some() && !self.model.trim().is_empty(),
-                        egui::Button::new(RichText::new("전체 시트 분석하기  →").family(semibold_family()).color(GREEN_INK))
+                        egui::Button::new(RichText::new("전체 시트 분석하기").family(semibold_family()).color(GREEN_INK))
                             .fill(BRAND).corner_radius(5.0).min_size(Vec2::new(ui.available_width(), 43.0))
                     ).clicked() { self.start(ctx); }
                     ui.add_space(18.0);
                     ui.label(RichText::new("문서 → 구조 → 관계").size(11.5).color(MUTED));
+                });
                 });
             });
     }
@@ -1176,7 +1206,7 @@ impl Desktop {
                 graph.response.rect.center().x,
                 graph.response.rect.bottom() - 34.0,
             ),
-            Vec2::new(338.0, 44.0),
+            Vec2::new(242.0, 44.0),
         );
         ui.painter().rect_filled(
             toolbar.translate(Vec2::new(0.0, 3.0)),
@@ -1192,22 +1222,27 @@ impl Desktop {
                 .inner_margin(egui::Margin::symmetric(9, 7))
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
-                        if ui.button("−").on_hover_text("축소").clicked() {
+                        if panel_icons::icon_button(ui, Icon::Minus, "축소").clicked() {
                             self.zoom = (self.zoom - 0.1).max(0.7);
                         }
                         ui.label(RichText::new(format!("{:.0}%", self.zoom * 100.0)).size(13.0));
-                        if ui.button("+").on_hover_text("확대").clicked() {
+                        if panel_icons::icon_button(ui, Icon::Plus, "확대").clicked() {
                             self.zoom = (self.zoom + 0.1).min(1.35);
                         }
                         ui.separator();
-                        if ui.button("화면 맞춤").clicked() {
+                        if panel_icons::icon_button(ui, Icon::Fit, "화면 맞춤").clicked() {
                             self.zoom = 1.0;
                         }
                         ui.separator();
                         export_requested = ui
-                            .add_enabled(!self.busy, egui::Button::new("결과 저장"))
-                            .on_hover_text("JSON 분석 결과, Mermaid ERD, SQL 초안을 저장합니다.")
-                            .clicked();
+                            .add_enabled_ui(!self.busy, |ui| {
+                                panel_icons::icon_button(ui, Icon::Download, "결과 저장")
+                                    .on_hover_text(
+                                        "JSON 분석 결과, Mermaid ERD, SQL 초안을 저장합니다.",
+                                    )
+                                    .clicked()
+                            })
+                            .inner;
                     });
                 });
         });
@@ -1334,108 +1369,70 @@ impl Desktop {
     fn toolrail(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("toolrail")
             .resizable(false)
-            .exact_width(48.0)
-            .frame(egui::Frame::NONE.fill(PANEL).inner_margin(6.0))
+            .exact_width(56.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 6)),
+            )
             .show(ctx, |ui| {
-                ui.add_space(10.0);
-                for (view, label, kind) in
-                    [(View::Diagram, "관계", 0), (View::Structure, "원본", 1)]
-                {
-                    let selected = self.view == view;
-                    let (rect, response) =
-                        ui.allocate_exact_size(Vec2::new(35.0, 35.0), egui::Sense::click());
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-                    });
-                    let painter = ui.painter();
-                    if response.hovered() {
-                        painter.rect_filled(rect, 0.0, PANEL_ALT);
-                    }
-                    let color = if selected { ACCENT } else { TEXT };
-                    let center = rect.center();
-                    let stroke = Stroke::new(1.2_f32, color);
-                    if kind == 0 {
-                        for point in [
-                            center + Vec2::new(-7.0, -6.0),
-                            center + Vec2::new(7.0, -6.0),
-                            center + Vec2::new(0.0, 7.0),
-                        ] {
-                            painter.line_segment([center, point], stroke);
-                            painter.rect_filled(
-                                egui::Rect::from_center_size(point, Vec2::splat(5.0)),
-                                1.0,
-                                color,
-                            );
-                        }
-                    } else {
-                        let r = egui::Rect::from_center_size(center, Vec2::new(17.0, 16.0));
-                        painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Inside);
-                        for y in [-3.0, 3.0] {
-                            painter.line_segment(
-                                [center + Vec2::new(-7.0, y), center + Vec2::new(7.0, y)],
-                                stroke,
-                            );
-                        }
-                        painter.line_segment(
-                            [
-                                center + Vec2::new(-2.0, -7.0),
-                                center + Vec2::new(-2.0, 7.0),
-                            ],
-                            stroke,
-                        );
-                    }
-                    if response.clicked() {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for (view, label, icon) in [
+                    (View::Diagram, "관계", Icon::Relations),
+                    (View::Structure, "원본", Icon::Grid),
+                ] {
+                    if panel_icons::icon_button_colored(
+                        ui,
+                        icon,
+                        label,
+                        if self.view == view { ACCENT } else { MUTED },
+                    )
+                    .clicked()
+                    {
                         self.view = view;
                     }
-                    response.on_hover_text(label);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(label)
-                                .size(11.0)
-                                .family(if selected {
-                                    semibold_family()
-                                } else {
-                                    egui::FontFamily::Proportional
-                                })
-                                .color(if selected { ACCENT } else { MUTED }),
-                        );
-                    });
-                    ui.add_space(12.0);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    ui.add_space(6.0);
-                    let (rect, response) =
-                        ui.allocate_exact_size(Vec2::splat(35.0), egui::Sense::click());
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "설정")
-                    });
-                    let painter = ui.painter();
-                    if response.hovered() || response.has_focus() {
-                        painter.rect_filled(rect, 4.0, PANEL_ALT);
-                    }
-                    let color = if self.view == View::Settings {
-                        ACCENT
-                    } else if response.hovered() || response.has_focus() {
-                        TEXT
-                    } else {
-                        MUTED
-                    };
-                    let center = rect.center();
-                    let stroke = Stroke::new(1.3_f32, color);
-                    let teeth = (0..32)
-                        .map(|i| {
-                            let angle = std::f32::consts::TAU * i as f32 / 32.0;
-                            let radius = if matches!(i % 4, 1 | 2) { 9.0 } else { 7.0 };
-                            center + Vec2::angled(angle) * radius
-                        })
-                        .collect();
-                    painter.add(egui::Shape::closed_line(teeth, stroke));
-                    painter.circle_stroke(center, 3.0, stroke);
-                    if response.on_hover_text("설정 · ⌘,").clicked() {
+                    if panel_icons::icon_button_colored(
+                        ui,
+                        Icon::Settings,
+                        "설정",
+                        if self.view == View::Settings {
+                            ACCENT
+                        } else {
+                            MUTED
+                        },
+                    )
+                    .on_hover_text("설정 · ⌘,")
+                    .clicked()
+                    {
                         self.view = View::Settings;
                         self.workspace_collapsed = false;
                     }
                 });
+            });
+    }
+
+    fn workspace_restore(&mut self, ctx: &egui::Context) {
+        if !self.workspace_collapsed {
+            return;
+        }
+        let position = ctx.available_rect().left_top() + Vec2::new(6.0, 6.0);
+        egui::Area::new(egui::Id::new("workspace-restore"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .fixed_pos(position)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(6.0)
+                    .inner_margin(3.0)
+                    .show(ui, |ui| {
+                        if panel_icons::panel_button(ui, false, true).clicked() {
+                            self.workspace_collapsed = false;
+                        }
+                    });
             });
     }
 }
@@ -1490,21 +1487,12 @@ impl eframe::App for Desktop {
                 }
             });
         self.toolrail(ctx);
-        if self.workspace_collapsed {
-            egui::SidePanel::left("workspace")
-                .resizable(false)
-                .exact_width(36.0)
-                .frame(egui::Frame::NONE.fill(PANEL).inner_margin(4.0))
-                .show(ctx, |ui| {
-                    if crate::panel_icons::panel_button(ui, false, true).clicked() {
-                        self.workspace_collapsed = false;
-                    }
-                });
-        } else if self.view == View::Settings {
+        if self.view == View::Settings {
             self.settings_sidebar(ctx);
         } else {
             self.sidebar(ctx);
         }
+        self.workspace_restore(ctx);
         self.chat.show(
             ctx,
             &self.endpoint,

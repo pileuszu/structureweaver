@@ -6,7 +6,7 @@ Excel의 모든 워크시트에서 표·행/열 헤더·값의 구조를 분석�
 
 macOS 앱은 `dist/StructureWeaver.app`이며, `./scripts/package-dmg.sh`로 앱과 `Applications` 바로가기가 들어 있는 설치용 DMG를 만듭니다. DMG를 열어 앱을 Applications로 끌어 놓으면 됩니다. Excel 설치는 필요하지 않습니다. 구조 분석에는 Llama에서 이미지 입력이 가능한 모델과 로컬 API 서버를 준비합니다.
 
-현재 Apple Silicon 빌드의 파일명은 `StructureWeaver-0.1.3-macos-arm64.dmg`이며 macOS 12 이상을 대상으로 합니다. 스크립트는 실제 바이너리의 버전·아키텍처·최소 OS를 패키지에 기록하고 SHA256 파일도 생성합니다. 기본 빌드는 개인 테스트용 ad hoc 서명이며 Apple 공증은 포함하지 않습니다. 외부 배포용 Developer ID 서명은 `STRUCTUREWEAVER_SIGNING_IDENTITY`로 지정할 수 있고, 공증은 별도로 진행해야 합니다. [Apple 배포 안내](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+현재 Apple Silicon 빌드의 파일명은 `StructureWeaver-0.1.4-macos-arm64.dmg`이며 macOS 12 이상을 대상으로 합니다. 스크립트는 실제 바이너리의 버전·아키텍처·최소 OS를 패키지에 기록하고 SHA256 파일도 생성합니다. 기본 빌드는 개인 테스트용 ad hoc 서명이며 Apple 공증은 포함하지 않습니다. 외부 배포용 Developer ID 서명은 `STRUCTUREWEAVER_SIGNING_IDENTITY`로 지정할 수 있고, 공증은 별도로 진행해야 합니다. [Apple 배포 안내](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 1. 왼쪽 사이드 탭 맨 아래의 **설정 아이콘**(또는 `⌘,`)에서 `http://127.0.0.1:9931/v1` 서버 연결을 확인하고 비전 모델을 선택합니다.
 2. **파일 추가하기**로 `.xlsx` 또는 `.xlsm` 파일을 열거나 창에 끌어 놓습니다. 숨김·빈 시트도 목록에 표시됩니다.
@@ -74,9 +74,11 @@ mkdir -p output
 
 원본 시트 화면은 [GridCraft의 중앙 그리드 구성](https://github.com/storytold/gridcraft/blob/76416d4869a020baf8e9ee91b0fd8b35a777e6cc/crates/ui-egui/src/app.rs#L242)을 참고해 패널 사이의 전체 영역을 여백 없이 사용합니다. 시트 위 제목·요약·수식줄을 없애고, 셀 값·수식 확인, 이동, 배율, 보기와 분석 구조를 왼쪽 **시트 도구**로 옮겼습니다. 빈 셀 격자도 화면 끝까지 이어집니다. 상단 앱 헤더를 없애고, 서버·모델은 왼쪽 하단 **설정 아이콘**에서 관리합니다. 설정은 메인 페이지로 열리고 왼쪽에 **서버 연결·분석 모델** 하위 메뉴가 표시됩니다. 분석 결과 저장은 **관계 → 결과 저장**에서 실행합니다. 스위치·체크박스형 토글은 사용하지 않습니다.
 
-왼쪽 파일 패널은 열린 문서 카드 아래에 **파일 추가하기**를 배치합니다. 파일명은 좌우 패널 모두 한 줄 말줄임과 전체 이름 툴팁을 사용합니다. 우측은 출처·근거 패널 대신 **에이전트 대화**를 고정하며, 좌우 패널은 각각 아이콘으로 접고 펼칠 수 있습니다.
+왼쪽 파일 패널은 열린 문서 카드 아래에 **파일 추가하기**를 배치합니다. 파일명은 좌우 패널 모두 한 줄 말줄임과 전체 이름 툴팁을 사용합니다. 우측은 출처·근거 패널 대신 **에이전트 대화**를 고정합니다. 좌우 패널은 40px 헤더, 18px 아이콘, 28px 버튼 영역으로 크기와 정렬을 맞췄습니다. 접기 버튼은 각 패널의 안쪽 가장자리에 있으며, 접으면 애니메이션과 함께 패널 전체가 사라지고 원본 시트 위의 펼치기 버튼만 남습니다.
 
 화면에는 Pretendard Regular·SemiBold를 내장해 한글·영문을 함께 표시합니다. 별도 폰트 설치가 필요 없으며, 글꼴 라이선스는 `assets/fonts/OFL.txt`와 앱 번들에 포함됩니다.
+
+패널·탐색·대화 아이콘은 공식 **Lucide 1.81.0** 아이콘 폰트 하나로 통일합니다. 아이콘은 앱에 내장되며 실행 중 다운로드하지 않습니다. 출처·해시는 `assets/icons/lucide/README.md`, ISC 및 Feather 유래 아이콘의 MIT 고지는 `assets/icons/lucide/LICENSE`에 있으며 앱 번들에도 함께 포함됩니다.
 
 원본 시트에는 문서가 지정한 설치 글꼴을 우선 사용합니다. `fixtures/styled.xlsx`는 병합·색상·테두리·날짜·통화·틀 고정 등을 확인하는 예제입니다. 재생성은 `python3 scripts/make_style_fixture.py`로 하며, 이 개발용 스크립트에만 `openpyxl`이 필요합니다. 앱 실행은 Rust 바이너리만 사용합니다.
 
