@@ -13,6 +13,8 @@
 | `drawings.rs` / `ooxml.rs` | Bounded OPC relationships, anchored shapes/groups/images/VML appearance, text and native drawing renderer |
 | `chart_3d.rs` | Depth-sorted 3D chart meshes, camera projection and bounded scene geometry |
 | `drawing_effects.rs` | Bounded alpha-mask compositing for shadows, glow, soft edges and reflection; projected shape depth/bevel |
+| `chat.rs` | Fixed, collapsible local conversation UI with independent worker, document-scoped history and bounded source excerpts |
+| `panel_icons.rs` | Shared accessible buttons for collapsing and restoring workspace/conversation panels |
 | `sheet_view.rs` | Edge-to-edge read-only native worksheet canvas with source fonts, geometry, merges, frozen panes and viewport culling; controls are hosted in the workspace sidebar |
 | `render.rs` | Unicode text and cell-type overlay PNGs with global row/column labels |
 | `llama.rs` | Local-only blocking HTTP transport, model discovery, vision + JSON schema requests, bounded errors/timeouts |
@@ -73,8 +75,10 @@ Visual parsing bounds XML depth/size, decoded images, objects and chart series/p
 
 ## UI style reference
 
-The user selected [FigCraft](https://github.com/storytold/figcraft) as the visual reference. We inspected the running application and its public `crates/ui-egui/src/theme.rs` and `toolbar.rs` at commit `8eb0b87646c5aef712326d6c431ccde5408630de`. The resulting interface follows its light editor style: white side panels, #F5F5F5 canvas, #E6E6E6 dividers, #1E1E1E text, green selection/actions, compact document bar and floating canvas tools. StructureWeaver retains its own original woven icon, data workflow and original Rust UI implementation; FigCraft branding and proprietary third-party product assets are not embedded.
+The user selected [FigCraft](https://github.com/storytold/figcraft) as the visual reference. We inspected the running application and its public `crates/ui-egui/src/theme.rs` and `toolbar.rs` at commit `8eb0b87646c5aef712326d6c431ccde5408630de`. The resulting interface follows its light editor style: white side panels, #F5F5F5 canvas, #E6E6E6 dividers, #1E1E1E text, green selection/actions and floating canvas tools. StructureWeaver retains its own original woven icon, data workflow and original Rust UI implementation; FigCraft branding and proprietary third-party product assets are not embedded.
 
 The editable workbench composition is authored with DesignCraft's installed CLI. The original vector icon is authored and exported using FigCraft's documented local control protocol. Reproduction command sources live in `scripts/design_workbench.py` and `scripts/design_brand.py`; editable documents and rendered assets live in `design/`.
 
-Server and model controls are confined to the Settings window (button or Command-comma). Workspace navigation uses ordinary buttons with text/line selection indicators. Worksheet visibility uses explicit menu commands; the interface avoids switch, checkbox and selectable-toggle styling.
+The application has no top header; the worksheet and side panels begin directly below the OS title bar. Export is a contextual action in the diagram view. The Settings icon at the bottom of the left navigation rail (or Command-comma) opens a main page with server/model sections in the workspace sidebar, rather than a popup. A fixed conversation panel replaces the evidence inspector on the right. Both workspace and conversation panels collapse into narrow icon strips and can be restored without losing their state. Workspace navigation uses ordinary buttons with icon color and text weight to indicate selection, without left-edge selection lines. Worksheet visibility uses explicit menu commands; the interface avoids switch, checkbox and selectable-toggle styling.
+
+The conversation uses the same loopback-only Llama client, with a text completion path separate from structure JSON requests. Prompts include bounded source coordinates and analysis metadata, excluding presentation styles. Conversation history resets on document changes, late responses are discarded, and collapsing the panel preserves pending work. It provides read-only answers rather than executing application actions.

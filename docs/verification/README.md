@@ -136,6 +136,30 @@ All **111 tests**, strict Clippy and formatting checks pass. The arm64 0.1.2 DMG
 was verified, mounted read-only, and its bundled executable version and signature
 checked. It remains an ad hoc signed local release without Apple notarization.
 
+## Workspace navigation and local conversation — 2026-11-27
+
+The 0.1.3 desktop removes the app header, left selection bars, evidence tab and
+source/evidence inspector. Settings opens in the main page with Server and Model
+sections in the left workspace. The current file card precedes the Add File
+button; filenames use one-line truncation and full-name tooltips. A fixed local
+conversation panel occupies the right side, and both side panels collapse into
+narrow strips with ordinary accessible expand buttons.
+
+A separately launched preview used the synthetic demo analysis with a long
+Korean filename. Native checks at 1360×900 and 1000×680 confirmed main-page
+settings, live model discovery, truncated filenames, full worksheet canvas,
+collapse/restore with retained state and the diagram's result-save control.
+The local Gemma model answered a Customers question with three names and B2–B4
+coordinates. Its response arrived while the conversation panel was collapsed
+and appeared after restoring the panel. No user document was used for this test.
+
+All **117 automated tests**, strict Clippy and formatting checks pass. New tests
+cover bounded UTF-8 history and excerpts, search-budget fallback, source-data
+immutability, stale responses after document changes, alternating HTTP roles,
+and explicit error handling. Conversation prompts exclude rendering styles,
+disclose partial excerpts, and never execute file edits or application actions.
+The versioned arm64 DMG is ad hoc signed, without Apple notarization.
+
 ## Local model inference — 2026-11-06
 
 | Case | Actual local inference outcome |

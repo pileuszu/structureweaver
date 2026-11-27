@@ -31,7 +31,6 @@ const GREEN_INK: Color32 = Color32::from_rgb(7, 53, 42);
 const SELECTED: Color32 = Color32::from_rgb(224, 251, 241);
 const LAVENDER: Color32 = Color32::from_rgb(151, 71, 255);
 const WARM: Color32 = Color32::from_rgb(157, 101, 0);
-const TAB_BAR: Color32 = Color32::from_rgb(232, 232, 232);
 
 pub fn run() -> anyhow::Result<()> {
     let initial = std::env::var_os("STRUCTUREWEAVER_OPEN_ANALYSIS")
@@ -96,7 +95,13 @@ enum Event {
 enum View {
     Diagram,
     Structure,
-    Report,
+    Settings,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum SettingsSection {
+    Server,
+    Model,
 }
 
 struct Desktop {
@@ -104,7 +109,8 @@ struct Desktop {
     model: String,
     models: Vec<String>,
     connected: bool,
-    settings_open: bool,
+    settings_section: SettingsSection,
+    workspace_collapsed: bool,
     document: Option<Document>,
     file: Option<PathBuf>,
     result: Option<Analysis>,
@@ -123,6 +129,7 @@ struct Desktop {
     inspect_col: u32,
     zoom: f32,
     sheet_view: crate::sheet_view::SheetView,
+    chat: crate::chat::ChatPanel,
 }
 
 impl Desktop {
@@ -197,7 +204,8 @@ impl Desktop {
             model: String::new(),
             models: vec![],
             connected: false,
-            settings_open: false,
+            settings_section: SettingsSection::Server,
+            workspace_collapsed: false,
             document: None,
             file: None,
             result: None,
@@ -216,6 +224,7 @@ impl Desktop {
             inspect_col: 1,
             zoom: 1.0,
             sheet_view: crate::sheet_view::SheetView::new(fonts),
+            chat: Default::default(),
         }
     }
 
@@ -341,7 +350,7 @@ impl Desktop {
         self.model = result.model.clone();
         self.document = Some(result.document.clone());
         self.view = if result.tables.is_empty() {
-            View::Report
+            View::Structure
         } else {
             View::Diagram
         };
@@ -412,69 +421,179 @@ impl Desktop {
         }
     }
 
-    fn settings(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
-            return;
-        }
-        let mut open = self.settings_open;
-        let mut close = false;
-        egui::Window::new("설정")
-            .id(egui::Id::new("application-settings"))
-            .open(&mut open)
-            .collapsible(false)
+    fn settings_sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("workspace")
             .resizable(false)
-            .default_width(500.0)
+            .exact_width(236.0)
+            .frame(egui::Frame::NONE.fill(PANEL).inner_margin(16.0))
             .show(ctx, |ui| {
-                ui.label(RichText::new("로컬 Llama 연결").family(semibold_family()).size(17.0));
-                ui.label(RichText::new("Llama 앱에서 로컬 API 서버를 실행한 뒤 연결하세요.").size(12.0).color(MUTED));
-                ui.add_space(12.0);
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    ui.label("서버 주소");
-                    if ui.add(egui::TextEdit::singleline(&mut self.endpoint)
-                        .desired_width(f32::INFINITY).hint_text("http://127.0.0.1:9931/v1")).changed() {
-                        self.connected = false;
-                        self.models.clear();
+                ui.horizontal(|ui| {
+                    eyebrow(ui, "설정", MUTED);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::panel_icons::panel_button(ui, false, false).clicked() {
+                            self.workspace_collapsed = true;
+                        }
+                    });
+                });
+                ui.add_space(16.0);
+                for (section, label) in [
+                    (SettingsSection::Server, "서버 연결"),
+                    (SettingsSection::Model, "분석 모델"),
+                ] {
+                    let selected = self.settings_section == section;
+                    let (rect, response) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 42.0),
+                        egui::Sense::click(),
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+                    });
+                    if response.hovered() || response.has_focus() {
+                        ui.painter().rect_filled(rect, 4.0, PANEL_ALT);
                     }
-                    ui.add_space(6.0);
-                    ui.label("모델 ID");
-                    ui.add(egui::TextEdit::singleline(&mut self.model)
-                        .desired_width(f32::INFINITY).hint_text("연결 후 목록에서 선택하거나 직접 입력하세요"));
-                    if !self.models.is_empty() {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("사용 가능한 모델").size(12.0).color(MUTED));
-                        egui::ScrollArea::vertical().id_salt("settings-models").max_height(160.0).show(ui, |ui| {
-                            for model in &self.models {
-                                let current = self.model == *model;
-                                let label = RichText::new(short_model(model)).family(if current { semibold_family() } else { egui::FontFamily::Proportional });
-                                if ui.add(egui::Button::new(if current { label.underline() } else { label }).frame(false))
-                                    .on_hover_text(model).clicked() {
-                                    self.model = model.clone();
+                    ui.painter().text(
+                        rect.left_center() + Vec2::new(10.0, 0.0),
+                        Align2::LEFT_CENTER,
+                        label,
+                        if selected {
+                            semibold_font(13.5)
+                        } else {
+                            FontId::proportional(13.5)
+                        },
+                        if selected { ACCENT } else { TEXT },
+                    );
+                    if response.clicked() {
+                        self.settings_section = section;
+                    }
+                }
+            });
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("settings-page")
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width().min(640.0));
+                    let (title, description) = match self.settings_section {
+                        SettingsSection::Server => (
+                            "서버 연결",
+                            "Llama 앱에서 실행한 로컬 API 서버에 연결합니다.",
+                        ),
+                        SettingsSection::Model => (
+                            "분석 모델",
+                            "문서의 구조를 분석할 이미지 입력 지원 모델을 선택합니다.",
+                        ),
+                    };
+                    ui.heading(title);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(description).size(13.0).color(MUTED));
+                    ui.add_space(28.0);
+                    ui.add_enabled_ui(!self.busy, |ui| match self.settings_section {
+                        SettingsSection::Server => {
+                            ui.label(RichText::new("서버 주소").family(semibold_family()));
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.endpoint)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("http://127.0.0.1:9931/v1"),
+                                )
+                                .changed()
+                            {
+                                self.connected = false;
+                                self.models.clear();
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("문서는 이 컴퓨터의 Llama에서 분석합니다.")
+                                    .size(12.0)
+                                    .color(MUTED),
+                            );
+                        }
+                        SettingsSection::Model => {
+                            ui.label(RichText::new("모델 ID").family(semibold_family()));
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.model)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("목록에서 선택하거나 모델 ID를 직접 입력하세요"),
+                            );
+                            ui.add_space(22.0);
+                            ui.label(RichText::new("사용 가능한 모델").family(semibold_family()));
+                            ui.add_space(8.0);
+                            if self.models.is_empty() {
+                                ui.label(
+                                    RichText::new(if self.connected {
+                                        "Llama 앱에서 모델을 불러온 뒤 목록을 새로고침하세요."
+                                    } else {
+                                        "서버에 연결하면 사용 가능한 모델이 표시됩니다."
+                                    })
+                                    .size(13.0)
+                                    .color(MUTED),
+                                );
+                            } else {
+                                for model in &self.models {
+                                    let current = self.model == *model;
+                                    let label = RichText::new(short_model(model))
+                                        .family(if current {
+                                            semibold_family()
+                                        } else {
+                                            egui::FontFamily::Proportional
+                                        })
+                                        .color(if current { ACCENT } else { TEXT });
+                                    if ui
+                                        .add(
+                                            egui::Button::new(if current {
+                                                label.underline()
+                                            } else {
+                                                label
+                                            })
+                                            .frame(false),
+                                        )
+                                        .on_hover_text(model)
+                                        .clicked()
+                                    {
+                                        self.model = model.clone();
+                                    }
                                 }
                             }
-                        });
+                        }
+                    });
+                    ui.add_space(24.0);
+                    ui.horizontal(|ui| {
+                        let action = match self.settings_section {
+                            SettingsSection::Server => "서버 연결 / 확인",
+                            SettingsSection::Model => "모델 목록 새로고침",
+                        };
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new(action))
+                            .clicked()
+                        {
+                            self.connect(ui.ctx());
+                        }
+                        ui.label(
+                            RichText::new(if self.connected {
+                                "연결됨"
+                            } else if self.busy {
+                                "작업 중"
+                            } else {
+                                "연결 대기"
+                            })
+                            .size(12.0)
+                            .color(if self.connected {
+                                ACCENT
+                            } else {
+                                MUTED
+                            }),
+                        );
+                    });
+                    if let Some(error) = &self.error {
+                        ui.add_space(12.0);
+                        ui.colored_label(WARM, error);
                     }
-                });
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!self.busy, egui::Button::new("모델 연결 / 새로고침")).clicked() {
-                        self.connect(ctx);
-                    }
-                    ui.label(RichText::new(if self.connected { "연결됨" } else if self.busy { "작업 중" } else { "연결 대기" })
-                        .size(12.0).color(if self.connected { ACCENT } else { MUTED }));
-                });
-                ui.add_space(6.0);
-                ui.label(RichText::new("이미지 입력을 지원하는 모델을 선택하세요. 문서는 이 컴퓨터에서 분석합니다.").size(12.0).color(MUTED));
-                if let Some(error) = &self.error {
-                    ui.add_space(6.0);
-                    ui.colored_label(WARM, error);
-                }
-                ui.add_space(10.0);
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("닫기").clicked() { close = true; }
                 });
             });
-        self.settings_open = open && !close;
     }
 
     fn sidebar(&mut self, ctx: &egui::Context) {
@@ -484,10 +603,29 @@ impl Desktop {
             .frame(egui::Frame::NONE.fill(PANEL).inner_margin(16.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().id_salt("workspace-scroll").show(ui, |ui| {
-                    eyebrow(ui, "파일", MUTED);
-                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        eyebrow(ui, "파일", MUTED);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::panel_icons::panel_button(ui, false, false).clicked() {
+                                self.workspace_collapsed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    if let Some(document) = &self.document {
+                        card_frame().show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(&document.name)
+                                .size(13.5).family(semibold_family())).truncate())
+                                .on_hover_text(&document.name);
+                            ui.add_space(3.0);
+                            ui.label(RichText::new(format!("{}개 시트 · 원본 좌표 유지", document.pages.len()))
+                                .size(11.5).color(MUTED));
+                        });
+                        ui.add_space(8.0);
+                    }
                     if ui.add_enabled(!self.busy,
-                        egui::Button::new(RichText::new("+  엑셀 파일 열기").color(TEXT))
+                        egui::Button::new(RichText::new("+  파일 추가하기").size(13.5).color(TEXT))
                             .min_size(Vec2::new(ui.available_width(), 40.0))
                             .fill(PANEL_ALT).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(5.0)
                     ).clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Excel", &["xlsx", "xlsm"]).pick_file() {
@@ -497,15 +635,6 @@ impl Desktop {
                     ui.label(RichText::new("XLSX · XLSM / 파일을 끌어 놓으세요").size(11.5).color(MUTED));
                     ui.add_space(20.0);
                     if let Some(document) = &self.document {
-                        card_frame().show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            eyebrow(ui, "현재 문서", ACCENT);
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(&document.name).size(15.0).family(semibold_family()));
-                            ui.add_space(3.0);
-                            ui.label(RichText::new(format!("{}개 시트 · 원본 좌표 유지", document.pages.len())).size(11.5).color(MUTED));
-                        });
-                        ui.add_space(20.0);
                         ui.horizontal(|ui| {
                             eyebrow(ui, "시트 탐색", MUTED);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { metadata_label(ui, &document.pages.len().to_string(), MUTED); });
@@ -520,7 +649,6 @@ impl Desktop {
                                 if response.hovered() {
                                     painter.rect_filled(rect, 0.0, PANEL_ALT);
                                 }
-                                if selected { painter.rect_filled(egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 11.0), Vec2::new(2.0, 31.0)), 1.0, ACCENT); }
                                 let icon = rect.min + Vec2::new(16.0, 18.0);
                                 painter.rect_stroke(egui::Rect::from_center_size(icon, Vec2::new(12.0, 13.0)), 2.0, Stroke::new(1.0_f32, if selected { ACCENT } else { MUTED }), egui::StrokeKind::Inside);
                                 painter.line_segment([icon + Vec2::new(-4.0, -1.0), icon + Vec2::new(4.0, -1.0)], Stroke::new(1.0_f32, MUTED));
@@ -538,12 +666,6 @@ impl Desktop {
                                 }
                                 response.on_hover_text(&page.name);
                             }
-                        });
-                    } else {
-                        card_frame().show(ui, |ui| {
-                            ui.label(RichText::new("문서를 기다리고 있어요").size(14.0).family(semibold_family()));
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("숨김 시트를 포함한 전체 구조를 함께 분석합니다.").size(13.0).color(MUTED));
                         });
                     }
                     if self.view == View::Structure {
@@ -692,17 +814,20 @@ impl Desktop {
                 .count();
             if incomplete > 0 {
                 ui.add_space(8.0);
-                if ui
-                    .link(
-                        RichText::new(format!("검토가 필요한 시트 {incomplete}개 →"))
-                            .size(12.0)
-                            .color(WARM),
-                    )
-                    .on_hover_text("분석 범위와 시트별 미해결 영역을 확인합니다.")
-                    .clicked()
-                {
-                    self.view = View::Report;
-                }
+                ui.label(
+                    RichText::new(format!("검토가 필요한 시트 {incomplete}개"))
+                        .size(12.0)
+                        .color(WARM),
+                )
+                .on_hover_text(
+                    result
+                        .pages
+                        .iter()
+                        .filter(|page| !matches!(page.state.as_str(), "complete" | "empty"))
+                        .map(|page| format!("{}: {}", page.page_name, page.message))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
             }
         }
     }
@@ -732,15 +857,21 @@ impl Desktop {
         }
     }
 
-    fn diagram(&mut self, ui: &mut egui::Ui, compact_inspector: bool) {
+    fn diagram(&mut self, ui: &mut egui::Ui) {
         let Some(result) = self.result.as_ref() else {
             self.empty(ui);
             return;
         };
         if result.schema.entities.is_empty() {
             card_frame().show(ui, |ui| {
-                ui.label("생성된 엔터티가 없습니다. 분석 범위에서 각 시트의 결과를 확인하세요.");
+                ui.label("생성된 엔터티가 없습니다. 원본 시트와 분석 상태를 확인하세요.");
             });
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("결과 저장"))
+                .clicked()
+            {
+                self.export(ui.ctx());
+            }
             return;
         }
         let z = self.zoom;
@@ -779,8 +910,7 @@ impl Desktop {
             }
             y += max_height + row_gap;
         }
-        let reserved = if compact_inspector { 192.0 } else { 35.0 };
-        let canvas_height = (ui.available_height() - reserved).max(220.0);
+        let canvas_height = (ui.available_height() - 35.0).max(220.0);
         let graph = egui::Frame::NONE
             .fill(BG)
             .stroke(Stroke::new(1.0_f32, BORDER))
@@ -1034,7 +1164,7 @@ impl Desktop {
                                 self.selected_entity = Some(entity.id.clone());
                             }
                             response.on_hover_text(format!(
-                                "{} · {}개 속성\n선택하면 원본과 추론 근거를 볼 수 있습니다.",
+                                "{} · {}개 속성\n선택하면 연결된 관계를 강조합니다.",
                                 entity.name,
                                 entity.attributes.len()
                             ));
@@ -1046,13 +1176,14 @@ impl Desktop {
                 graph.response.rect.center().x,
                 graph.response.rect.bottom() - 34.0,
             ),
-            Vec2::new(278.0, 44.0),
+            Vec2::new(338.0, 44.0),
         );
         ui.painter().rect_filled(
             toolbar.translate(Vec2::new(0.0, 3.0)),
             13.0,
             Color32::from_black_alpha(15),
         );
+        let mut export_requested = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar), |ui| {
             egui::Frame::NONE
                 .fill(PANEL)
@@ -1061,15 +1192,6 @@ impl Desktop {
                 .inner_margin(egui::Margin::symmetric(9, 7))
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
-                        egui::Frame::NONE
-                            .fill(BRAND)
-                            .corner_radius(5.0)
-                            .inner_margin(egui::Margin::symmetric(7, 4))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("↖").color(GREEN_INK).size(16.0))
-                                    .on_hover_text("엔터티를 선택해 근거 보기");
-                            });
-                        ui.separator();
                         if ui.button("−").on_hover_text("축소").clicked() {
                             self.zoom = (self.zoom - 0.1).max(0.7);
                         }
@@ -1081,6 +1203,11 @@ impl Desktop {
                         if ui.button("화면 맞춤").clicked() {
                             self.zoom = 1.0;
                         }
+                        ui.separator();
+                        export_requested = ui
+                            .add_enabled(!self.busy, egui::Button::new("결과 저장"))
+                            .on_hover_text("JSON 분석 결과, Mermaid ERD, SQL 초안을 저장합니다.")
+                            .clicked();
                     });
                 });
         });
@@ -1094,231 +1221,9 @@ impl Desktop {
                     .color(MUTED),
             );
         });
-        if compact_inspector {
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical()
-                .id_salt("compact-evidence")
-                .max_height(145.0)
-                .show(ui, |ui| {
-                    self.evidence(ui);
-                });
+        if export_requested {
+            self.export(ui.ctx());
         }
-    }
-
-    fn evidence(&mut self, ui: &mut egui::Ui) {
-        let Some(result) = self.result.as_ref() else {
-            return;
-        };
-        eyebrow(ui, "원본 · 추론 근거", ACCENT);
-        ui.add_space(10.0);
-        let Some(entity) = result
-            .schema
-            .entities
-            .iter()
-            .find(|e| Some(&e.id) == self.selected_entity.as_ref())
-        else {
-            ui.label(
-                RichText::new("엔터티를 선택하면 원본 셀과 추론 근거를 보여줍니다.").color(MUTED),
-            );
-            return;
-        };
-        ui.label(
-            RichText::new(&entity.name)
-                .size(21.0)
-                .family(semibold_family()),
-        );
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            metadata_label(ui, &format!("{}개 행", entity.row_count), MUTED);
-            metadata_label(ui, &format!("{}개 속성", entity.attributes.len()), LAVENDER);
-        });
-        ui.add_space(17.0);
-        card_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new("원본과 연결된 설계")
-                    .size(13.0)
-                    .color(ACCENT)
-                    .family(semibold_family()),
-            );
-            ui.add_space(5.0);
-            ui.label(
-                RichText::new("셀 범위를 눌러 실제 값과 헤더를 확인하세요.")
-                    .size(13.0)
-                    .color(MUTED),
-            );
-        });
-        ui.add_space(18.0);
-        eyebrow(ui, "속성 / SOURCE", MUTED);
-        ui.add_space(8.0);
-        for attribute in &entity.attributes {
-            ui.push_id((&entity.id, &attribute.name), |ui| {
-                ui.label(
-                    RichText::new(&attribute.name)
-                        .size(13.5)
-                        .family(semibold_family()),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    metadata_label(ui, &attribute.data_type, MUTED);
-                    if attribute.primary_key {
-                        metadata_label(ui, "PK 후보", WARM);
-                    }
-                    if attribute.nullable {
-                        metadata_label(ui, "NULL 허용", MUTED);
-                    }
-                });
-                if let SourceRegion::Cells { bounds } = attribute.source.region {
-                    let page = result
-                        .document
-                        .pages
-                        .iter()
-                        .find(|p| p.id == attribute.source.page_id);
-                    let name = page
-                        .map(|p| p.name.as_str())
-                        .unwrap_or(&attribute.source.page_id);
-                    if ui
-                        .link(format!("{name} · {}  ↗", range_name(bounds)))
-                        .clicked()
-                        && let Some(index) = result
-                            .document
-                            .pages
-                            .iter()
-                            .position(|p| p.id == attribute.source.page_id)
-                    {
-                        self.selected_page = index;
-                        self.selected_table = Some(entity.table_id.clone());
-                        self.inspect_row = bounds.top;
-                        self.inspect_col = bounds.left;
-                        self.view = View::Structure;
-                    }
-                }
-                ui.label(RichText::new("관측값").size(11.5).color(MUTED));
-                ui.label(RichText::new(attribute.sample_values.join(" · ")).size(13.0));
-            });
-            ui.add_space(3.0);
-        }
-        ui.add_space(17.0);
-        ui.separator();
-        ui.add_space(15.0);
-        eyebrow(ui, "관계 근거", LAVENDER);
-        ui.add_space(9.0);
-        let relations: Vec<_> = result
-            .schema
-            .relationships
-            .iter()
-            .filter(|r| r.from_entity == entity.id || r.to_entity == entity.id)
-            .collect();
-        if relations.is_empty() {
-            ui.label(
-                RichText::new("이 엔터티에서 확인된 관계 후보가 없습니다.")
-                    .size(13.0)
-                    .color(MUTED),
-            );
-        }
-        for relation in relations {
-            card_frame().show(ui, |ui| {
-                let from = result
-                    .schema
-                    .entities
-                    .iter()
-                    .find(|e| e.id == relation.from_entity)
-                    .map(|e| e.name.as_str())
-                    .unwrap_or(&relation.from_entity);
-                let to = result
-                    .schema
-                    .entities
-                    .iter()
-                    .find(|e| e.id == relation.to_entity)
-                    .map(|e| e.name.as_str())
-                    .unwrap_or(&relation.to_entity);
-                ui.label(
-                    RichText::new(format!("{from} → {to}"))
-                        .size(13.0)
-                        .family(semibold_family()),
-                );
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    metadata_label(ui, cardinality_label(&relation.cardinality), ACCENT);
-                    metadata_label(
-                        ui,
-                        &format!("{:.0}%", relation.confidence * 100.0),
-                        LAVENDER,
-                    );
-                });
-                ui.label(RichText::new(&relation.evidence).size(11.5).color(MUTED));
-            });
-            ui.add_space(8.0);
-        }
-    }
-
-    fn report(&self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
-            .id_salt("report")
-            .show(ui, |ui| {
-                ui.heading("분석 범위와 추론 근거");
-                if let Some(result) = &self.result {
-                    ui.label(format!("사용 모델: {}", result.model));
-                    ui.add_space(10.0);
-                    for page in &result.pages {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&page.page_name).family(semibold_family()));
-                                let failed = page.state.contains("fail")
-                                    || page.state.contains("error")
-                                    || page.state.contains("partial");
-                                ui.colored_label(
-                                    if failed { WARM } else { ACCENT },
-                                    state_label(&page.state),
-                                );
-                                ui.label(format!(
-                                    "{}/{}개 영역",
-                                    page.tiles_completed, page.tiles_total
-                                ));
-                            });
-                            ui.label(&page.message);
-                        });
-                    }
-                    for warning in result
-                        .document
-                        .warnings
-                        .iter()
-                        .chain(&result.warnings)
-                        .chain(&result.schema.warnings)
-                    {
-                        ui.colored_label(WARM, warning);
-                    }
-                    ui.add_space(15.0);
-                    ui.label(RichText::new("관계 후보").small().color(ACCENT));
-                    for relationship in &result.schema.relationships {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.monospace(format!(
-                                "{}.{} → {}.{}",
-                                relationship.from_entity,
-                                relationship.from_attribute,
-                                relationship.to_entity,
-                                relationship.to_attribute
-                            ));
-                            ui.label(format!(
-                                "{} · {} · 신뢰도 {:.0}%",
-                                relationship.cardinality,
-                                relationship.status,
-                                relationship.confidence * 100.0
-                            ));
-                            ui.label(&relationship.evidence);
-                        });
-                    }
-                } else if let Some(document) = &self.document {
-                    for warning in &document.warnings {
-                        ui.colored_label(WARM, warning);
-                    }
-                    ui.label("분석을 시작하면 전체 시트의 처리 범위와 관계 근거를 보여줍니다.");
-                }
-                ui.add_space(16.0);
-                ui.separator();
-                ui.label(RichText::new("실행 기록").small().color(MUTED));
-                for message in &self.log {
-                    ui.label(message);
-                }
-            });
     }
 
     fn empty(&self, ui: &mut egui::Ui) {
@@ -1395,7 +1300,7 @@ impl Desktop {
                 RichText::new(match self.view {
                     View::Diagram => "관계 다이어그램",
                     View::Structure => "테이블 · 원본",
-                    View::Report => "분석 범위 · 근거",
+                    View::Settings => "설정",
                 })
                 .size(13.5)
                 .family(semibold_family()),
@@ -1433,11 +1338,9 @@ impl Desktop {
             .frame(egui::Frame::NONE.fill(PANEL).inner_margin(6.0))
             .show(ctx, |ui| {
                 ui.add_space(10.0);
-                for (view, label, kind) in [
-                    (View::Diagram, "관계", 0),
-                    (View::Structure, "원본", 1),
-                    (View::Report, "근거", 2),
-                ] {
+                for (view, label, kind) in
+                    [(View::Diagram, "관계", 0), (View::Structure, "원본", 1)]
+                {
                     let selected = self.view == view;
                     let (rect, response) =
                         ui.allocate_exact_size(Vec2::new(35.0, 35.0), egui::Sense::click());
@@ -1447,12 +1350,6 @@ impl Desktop {
                     let painter = ui.painter();
                     if response.hovered() {
                         painter.rect_filled(rect, 0.0, PANEL_ALT);
-                    }
-                    if selected {
-                        painter.line_segment(
-                            [rect.left_top(), rect.left_bottom()],
-                            Stroke::new(2.0_f32, ACCENT),
-                        );
                     }
                     let color = if selected { ACCENT } else { TEXT };
                     let center = rect.center();
@@ -1470,7 +1367,7 @@ impl Desktop {
                                 color,
                             );
                         }
-                    } else if kind == 1 {
+                    } else {
                         let r = egui::Rect::from_center_size(center, Vec2::new(17.0, 16.0));
                         painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Inside);
                         for y in [-3.0, 3.0] {
@@ -1486,14 +1383,6 @@ impl Desktop {
                             ],
                             stroke,
                         );
-                    } else {
-                        for y in [-6.0, 0.0, 6.0] {
-                            painter.circle_filled(center + Vec2::new(-7.0, y), 1.6, color);
-                            painter.line_segment(
-                                [center + Vec2::new(-2.0, y), center + Vec2::new(8.0, y)],
-                                stroke,
-                            );
-                        }
                     }
                     if response.clicked() {
                         self.view = view;
@@ -1513,6 +1402,40 @@ impl Desktop {
                     });
                     ui.add_space(12.0);
                 }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::splat(35.0), egui::Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "설정")
+                    });
+                    let painter = ui.painter();
+                    if response.hovered() || response.has_focus() {
+                        painter.rect_filled(rect, 4.0, PANEL_ALT);
+                    }
+                    let color = if self.view == View::Settings {
+                        ACCENT
+                    } else if response.hovered() || response.has_focus() {
+                        TEXT
+                    } else {
+                        MUTED
+                    };
+                    let center = rect.center();
+                    let stroke = Stroke::new(1.3_f32, color);
+                    let teeth = (0..32)
+                        .map(|i| {
+                            let angle = std::f32::consts::TAU * i as f32 / 32.0;
+                            let radius = if matches!(i % 4, 1 | 2) { 9.0 } else { 7.0 };
+                            center + Vec2::angled(angle) * radius
+                        })
+                        .collect();
+                    painter.add(egui::Shape::closed_line(teeth, stroke));
+                    painter.circle_stroke(center, 3.0, stroke);
+                    if response.on_hover_text("설정 · ⌘,").clicked() {
+                        self.view = View::Settings;
+                        self.workspace_collapsed = false;
+                    }
+                });
             });
     }
 }
@@ -1521,7 +1444,8 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
-            self.settings_open = true;
+            self.view = View::Settings;
+            self.workspace_collapsed = false;
         }
 
         if self.busy {
@@ -1531,64 +1455,6 @@ impl eframe::App for Desktop {
         if let Some(path) = dropped {
             self.load(ctx, path);
         }
-        egui::TopBottomPanel::top("brand")
-            .exact_height(40.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(TAB_BAR)
-                    .inner_margin(egui::Margin::symmetric(12, 5)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    woven_mark(ui, 23.0);
-                    ui.label(
-                        RichText::new("StructureWeaver")
-                            .size(13.5)
-                            .family(semibold_family()),
-                    );
-                    ui.add_space(11.0);
-                    egui::Frame::NONE
-                        .fill(PANEL)
-                        .inner_margin(egui::Margin::symmetric(14, 6))
-                        .corner_radius(5.0)
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(
-                                    self.document
-                                        .as_ref()
-                                        .map(|d| d.name.as_str())
-                                        .unwrap_or("새 문서"),
-                                )
-                                .size(13.0),
-                            );
-                        });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                self.result.is_some() && !self.busy,
-                                egui::Button::new(
-                                    RichText::new("내보내기  ↗")
-                                        .color(GREEN_INK)
-                                        .size(13.0)
-                                        .family(semibold_family()),
-                                )
-                                .fill(BRAND)
-                                .corner_radius(5.0)
-                                .min_size(Vec2::new(98.0, 28.0)),
-                            )
-                            .on_hover_text("JSON 분석 결과, Mermaid ERD, SQL 초안을 저장합니다.")
-                            .clicked()
-                        {
-                            self.export(ctx);
-                        }
-                        ui.add_space(7.0);
-                        if ui.add(egui::Button::new("설정").frame(false)).clicked() {
-                            self.settings_open = true;
-                        }
-                        ui.label(RichText::new("로컬 워크스페이스").size(11.5).color(MUTED));
-                    });
-                });
-            });
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::NONE
@@ -1623,25 +1489,29 @@ impl eframe::App for Desktop {
                         });
                 }
             });
-        let right_inspector = ctx.screen_rect().width() >= 1250.0
-            && self.result.is_some()
-            && self.view == View::Diagram;
         self.toolrail(ctx);
-        self.sidebar(ctx);
-        if right_inspector {
-            egui::SidePanel::right("evidence-sidebar")
+        if self.workspace_collapsed {
+            egui::SidePanel::left("workspace")
                 .resizable(false)
-                .exact_width(252.0)
-                .frame(egui::Frame::NONE.fill(PANEL).inner_margin(15.0))
+                .exact_width(36.0)
+                .frame(egui::Frame::NONE.fill(PANEL).inner_margin(4.0))
                 .show(ctx, |ui| {
-                    ui.add_space(3.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("evidence-scroll")
-                        .show(ui, |ui| {
-                            self.evidence(ui);
-                        });
+                    if crate::panel_icons::panel_button(ui, false, true).clicked() {
+                        self.workspace_collapsed = false;
+                    }
                 });
+        } else if self.view == View::Settings {
+            self.settings_sidebar(ctx);
+        } else {
+            self.sidebar(ctx);
         }
+        self.chat.show(
+            ctx,
+            &self.endpoint,
+            &self.model,
+            self.document.as_ref(),
+            self.result.as_ref(),
+        );
         let source_canvas = self.view == View::Structure
             && self
                 .document
@@ -1651,51 +1521,36 @@ impl eframe::App for Desktop {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(if source_canvas { PANEL } else { BG })
-                    .inner_margin(if source_canvas { 0.0 } else { 14.0 }),
+                    .fill(if source_canvas || self.view == View::Settings {
+                        PANEL
+                    } else {
+                        BG
+                    })
+                    .inner_margin(if source_canvas {
+                        0.0
+                    } else if self.view == View::Settings {
+                        24.0
+                    } else {
+                        14.0
+                    }),
             )
             .show(ctx, |ui| {
                 if source_canvas {
                     self.structure(ui);
                     return;
                 }
-                self.overview(ui);
-                if let Some(result) = &self.result {
-                    let incomplete = result
-                        .pages
-                        .iter()
-                        .filter(|p| !matches!(p.state.as_str(), "complete" | "empty"))
-                        .count();
-                    if incomplete > 0 {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(255, 246, 224))
-                            .inner_margin(8.0)
-                            .corner_radius(5.0)
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{incomplete}개 시트에 검토가 필요한 영역이 있습니다."
-                                        ))
-                                        .size(13.0)
-                                        .color(WARM),
-                                    );
-                                    if ui.link("분석 범위 확인 →").clicked() {
-                                        self.view = View::Report;
-                                    }
-                                });
-                            });
-                        ui.add_space(8.0);
-                    }
+                if self.view == View::Settings {
+                    self.settings(ui);
+                    return;
                 }
+                self.overview(ui);
                 match self.view {
-                    View::Diagram => self.diagram(ui, !right_inspector),
+                    View::Diagram => self.diagram(ui),
                     View::Structure if self.document.is_some() => self.structure(ui),
                     View::Structure => self.empty(ui),
-                    View::Report => self.report(ui),
+                    View::Settings => self.settings(ui),
                 }
             });
-        self.settings(ctx);
     }
 }
 
@@ -1756,17 +1611,6 @@ fn cardinality_label(value: &str) -> &str {
         _ => value,
     }
 }
-fn state_label(value: &str) -> &str {
-    match value {
-        "complete" => "완료",
-        "partial" => "검토 필요",
-        "failed" => "실패",
-        "empty" => "빈 시트",
-        "unsupported" => "미지원",
-        _ => value,
-    }
-}
-
 fn column_name(mut column: u32) -> String {
     let mut letters = Vec::new();
     while column > 0 {

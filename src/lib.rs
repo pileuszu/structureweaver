@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod charts;
+pub mod chat;
 pub mod conditional;
 mod conditional_icons;
 pub mod domain;
@@ -9,6 +10,7 @@ pub mod ingest;
 pub mod llama;
 pub mod number_format;
 mod ooxml;
+pub(crate) mod panel_icons;
 pub mod render;
 pub mod schema;
 mod sheet_view;

@@ -6,7 +6,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use structureweaver::llama::{LlamaClient, LlamaConfig};
+use structureweaver::llama::{ChatMessage, ChatRole, LlamaClient, LlamaConfig};
 
 #[derive(Debug)]
 struct Request {
@@ -207,4 +207,92 @@ fn remote_endpoints_are_rejected_before_any_request() {
         };
         assert!(error.to_string().contains("loopback"));
     }
+}
+
+#[test]
+fn chat_posts_alternating_plain_text_turns_and_preserves_grounding() {
+    let (client, handle) = server(vec![(
+        "200 OK",
+        envelope("Orders의 customer_id는 관계 후보입니다.", "stop"),
+    )]);
+    let context = "{\"sheet\":\"Orders\",\"row\":1,\"col\":2,\"value\":\"customer_id\"}";
+    let turns = vec![
+        ChatMessage {
+            role: ChatRole::User,
+            content: "테이블을 설명해줘".into(),
+        },
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: "Orders 표가 있습니다.".into(),
+        },
+        ChatMessage {
+            role: ChatRole::User,
+            content: "관계는?".into(),
+        },
+    ];
+    assert_eq!(
+        client.chat(context, &turns).unwrap(),
+        "Orders의 customer_id는 관계 후보입니다."
+    );
+    let requests = handle.join().unwrap();
+    assert!(
+        requests[0]
+            .head
+            .starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
+    );
+    let request: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(request["model"], "local-vision-test");
+    assert_eq!(request["stream"], false);
+    assert!(request.get("response_format").is_none());
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["system", "user", "assistant", "user"]
+    );
+    assert!(
+        messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted DATA")
+    );
+    assert!(messages[1]["content"].as_str().unwrap().contains(context));
+    assert!(
+        messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("테이블을 설명해줘")
+    );
+    assert_eq!(messages[3]["content"], "관계는?");
+}
+
+#[test]
+fn chat_errors_are_explicit_and_oversized_context_never_reaches_http() {
+    let (client, handle) = server(vec![
+        ("200 OK", "not json".into()),
+        ("200 OK", envelope("", "stop")),
+        ("200 OK", envelope("unfinished", "length")),
+        ("503 Service Unavailable", "model unavailable".into()),
+    ]);
+    let turns = vec![ChatMessage {
+        role: ChatRole::User,
+        content: "질문".into(),
+    }];
+    assert!(
+        client
+            .chat(&"x".repeat(24_001), &turns)
+            .unwrap_err()
+            .to_string()
+            .contains("문맥 범위")
+    );
+    let errors: Vec<_> = (0..4)
+        .map(|_| client.chat("{}", &turns).unwrap_err().to_string())
+        .collect();
+    assert_eq!(handle.join().unwrap().len(), 4);
+    assert!(errors[0].contains("invalid HTTP JSON"));
+    assert!(errors[1].contains("no message content"));
+    assert!(errors[2].contains("응답 길이 한도"));
+    assert!(errors[3].contains("503") && errors[3].contains("model unavailable"));
 }
