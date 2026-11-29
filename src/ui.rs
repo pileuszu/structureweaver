@@ -1353,108 +1353,91 @@ impl Desktop {
     }
 
     fn empty(&self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical()
+        let size_id = ui.make_persistent_id("welcome-content-height");
+        let content_height = ui
+            .ctx()
+            .data(|data| data.get_temp::<f32>(size_id))
+            .unwrap_or(0.0);
+        let top_space = ((ui.available_height() - content_height) / 2.0).max(0.0);
+        let measured_height = egui::ScrollArea::vertical()
             .id_salt("welcome")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(28.0);
-                ui.vertical_centered(|ui| {
-                    woven_mark(ui, 62.0);
-                    ui.add_space(18.0);
-                    ui.label(
-                        RichText::new("문서에 숨은 구조를 발견하세요.")
-                            .size(28.0)
-                            .color(TEXT)
-                            .family(semibold_family()),
-                    );
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("흩어진 시트와 복잡한 헤더를, 연결된 데이터 모델로.")
-                            .size(15.0)
-                            .color(MUTED),
-                    );
-                    ui.add_space(30.0);
-                    let width = ui.available_width().min(600.0);
-                    for (number, title, detail, color) in [
-                        (
-                            "01",
-                            "엑셀 파일을 불러오세요",
-                            "모든 시트와 병합 헤더, 숨김 영역까지 읽습니다.",
-                            ACCENT,
-                        ),
-                        (
-                            "02",
-                            "로컬 Llama로 구조를 분석하세요",
-                            "시트 이미지와 정확한 셀 정보를 함께 해석합니다.",
-                            LAVENDER,
-                        ),
-                        (
-                            "03",
-                            "관계를 검토하고 ERD를 내보내세요",
-                            "원본 셀을 추적하며 키와 관계 후보를 검토합니다.",
-                            WARM,
-                        ),
-                    ] {
-                        card_frame().show(ui, |ui| {
-                            ui.set_width((width - 26.0).max(200.0));
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(number).size(26.0).color(color));
-                                ui.add_space(10.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(title).size(15.0).family(semibold_family()),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(detail).size(13.0).color(MUTED));
-                                });
-                            });
-                        });
-                        ui.add_space(10.0);
-                    }
-                    ui.add_space(15.0);
-                    ui.label(
-                        RichText::new("EXCEL  →  STRUCTURE  →  ERD")
-                            .size(11.5)
-                            .color(MUTED),
-                    );
-                });
-            });
+                ui.add_space(top_space);
+                self.welcome_content(ui)
+            })
+            .inner;
+        if (measured_height - content_height).abs() > 0.5 {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(size_id, measured_height));
+            // Reflow before presenting the frame; the content and accessibility nodes exist once.
+            ui.ctx()
+                .request_discard("center welcome content after layout");
+        }
     }
 
-    fn overview(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+    fn welcome_content(&self, ui: &mut egui::Ui) -> f32 {
+        ui.vertical_centered(|ui| {
+            woven_mark(ui, 62.0);
+            ui.add_space(18.0);
             ui.label(
-                RichText::new(match self.view {
-                    View::Diagram => "관계 다이어그램",
-                    View::Structure => "테이블 · 원본",
-                    View::Settings => "설정",
-                })
-                .size(13.5)
-                .family(semibold_family()),
+                RichText::new("문서에 숨은 구조를 발견하세요.")
+                    .size(28.0)
+                    .color(TEXT)
+                    .family(semibold_family()),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(result) = &self.result {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}개 시트  ·  {}개 엔터티  ·  {}개 관계 후보",
-                            result.document.pages.len(),
-                            result.schema.entities.len(),
-                            result.schema.relationships.len()
-                        ))
-                        .size(11.5)
-                        .color(MUTED),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("Excel → Structure → ERD")
-                            .size(11.5)
-                            .color(MUTED),
-                    );
-                }
-            });
-        });
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(10.0);
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("흩어진 시트와 복잡한 헤더를, 연결된 데이터 모델로.")
+                    .size(15.0)
+                    .color(MUTED),
+            );
+            ui.add_space(30.0);
+            let width = ui.available_width().min(600.0);
+            for (number, title, detail, color) in [
+                (
+                    "01",
+                    "엑셀 파일을 불러오세요",
+                    "모든 시트와 병합 헤더, 숨김 영역까지 읽습니다.",
+                    ACCENT,
+                ),
+                (
+                    "02",
+                    "로컬 Llama로 구조를 분석하세요",
+                    "시트 이미지와 정확한 셀 정보를 함께 해석합니다.",
+                    LAVENDER,
+                ),
+                (
+                    "03",
+                    "관계를 검토하고 ERD를 내보내세요",
+                    "원본 셀을 추적하며 키와 관계 후보를 검토합니다.",
+                    WARM,
+                ),
+            ] {
+                card_frame().show(ui, |ui| {
+                    ui.set_width((width - 26.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(number).size(26.0).color(color));
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(title).size(15.0).family(semibold_family()));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(detail).size(13.0).color(MUTED));
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+            }
+            ui.add_space(15.0);
+            ui.label(
+                RichText::new("EXCEL  →  STRUCTURE  →  ERD")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+        })
+        .response
+        .rect
+        .height()
     }
 
     fn toolrail(&mut self, ctx: &egui::Context) {
@@ -1639,7 +1622,6 @@ impl eframe::App for Desktop {
                     self.settings(ui);
                     return;
                 }
-                self.overview(ui);
                 match self.view {
                     View::Diagram => self.diagram(ui),
                     View::Structure if self.document.is_some() => self.structure(ui),
