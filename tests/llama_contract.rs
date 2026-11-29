@@ -1,4 +1,5 @@
 //! Exercise the real HTTP client against bounded local HTTP mocks, never a model.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -6,7 +7,10 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use structureweaver::llama::{ChatMessage, ChatRole, LlamaClient, LlamaConfig};
+use structureweaver::{
+    chat_attachments::{Attachment, AttachmentContent},
+    llama::{ChatMessage, ChatRole, LlamaClient, LlamaConfig},
+};
 
 #[derive(Debug)]
 struct Request {
@@ -220,14 +224,17 @@ fn chat_posts_alternating_plain_text_turns_and_preserves_grounding() {
         ChatMessage {
             role: ChatRole::User,
             content: "테이블을 설명해줘".into(),
+            attachments: vec![],
         },
         ChatMessage {
             role: ChatRole::Assistant,
             content: "Orders 표가 있습니다.".into(),
+            attachments: vec![],
         },
         ChatMessage {
             role: ChatRole::User,
             content: "관계는?".into(),
+            attachments: vec![],
         },
     ];
     assert_eq!(
@@ -279,6 +286,7 @@ fn chat_errors_are_explicit_and_oversized_context_never_reaches_http() {
     let turns = vec![ChatMessage {
         role: ChatRole::User,
         content: "질문".into(),
+        attachments: vec![],
     }];
     assert!(
         client
@@ -295,4 +303,236 @@ fn chat_errors_are_explicit_and_oversized_context_never_reaches_http() {
     assert!(errors[1].contains("no message content"));
     assert!(errors[2].contains("응답 길이 한도"));
     assert!(errors[3].contains("503") && errors[3].contains("model unavailable"));
+}
+
+fn attached_text(name: &str, text: &str, truncated: bool) -> Attachment {
+    Attachment {
+        name: name.into(),
+        content: AttachmentContent::Text(text.into()),
+        truncated,
+    }
+}
+
+fn attached_image() -> Attachment {
+    let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        2,
+        2,
+        image::Rgb([40, 120, 80]),
+    ));
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&image)
+        .unwrap();
+    Attachment {
+        name: "참고 화면.jpg".into(),
+        content: AttachmentContent::Image {
+            data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
+        },
+        truncated: false,
+    }
+}
+
+#[test]
+fn chat_sends_text_attachments_as_named_untrusted_data_and_keeps_them_in_followups() {
+    let (client, handle) = server(vec![
+        ("200 OK", envelope("합계는 40입니다.", "stop")),
+        ("200 OK", envelope("첨부 CSV에서 확인했습니다.", "stop")),
+    ]);
+    let mut turns = vec![ChatMessage {
+        role: ChatRole::User,
+        content: "합계는?".into(),
+        attachments: vec![attached_text("매출.csv", "name,amount\nA,10\nB,30", true)],
+    }];
+    client.chat("{\"sheet\":\"Orders\"}", &turns).unwrap();
+    turns.push(ChatMessage {
+        role: ChatRole::Assistant,
+        content: "합계는 40입니다.".into(),
+        attachments: vec![],
+    });
+    turns.push(ChatMessage {
+        role: ChatRole::User,
+        content: "어느 파일 기준이야?".into(),
+        attachments: vec![],
+    });
+    client.chat("{\"sheet\":\"Orders\"}", &turns).unwrap();
+    for request in handle.join().unwrap() {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let first = messages[1]["content"].as_str().unwrap();
+        assert!(first.contains("Orders"));
+        assert!(first.contains("합계는?"));
+        assert!(first.contains("<attachment>"));
+        assert!(first.contains("매출.csv"));
+        assert!(first.contains("A,10\\nB,30"));
+        assert!(first.contains("\"truncated\":true"));
+        assert!(first.contains("일부 내용만 발췌"));
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.get("attachments").is_none())
+        );
+        if messages.len() == 4 {
+            assert_eq!(messages[2]["role"], "assistant");
+            assert_eq!(messages[3]["content"], "어느 파일 기준이야?");
+        }
+    }
+}
+
+#[test]
+fn chat_sends_local_images_as_multimodal_content_with_their_names_and_question() {
+    let (client, handle) = server(vec![("200 OK", envelope("표가 보입니다.", "stop"))]);
+    let image = attached_image();
+    let AttachmentContent::Image { data_url } = &image.content else {
+        unreachable!();
+    };
+    let turns = vec![ChatMessage {
+        role: ChatRole::User,
+        content: "이미지와 메모를 비교해줘".into(),
+        attachments: vec![
+            image.clone(),
+            attached_text("메모.txt", "매출 표입니다.", false),
+        ],
+    }];
+    assert_eq!(client.chat("문서 없음", &turns).unwrap(), "표가 보입니다.");
+    let requests = handle.join().unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let content = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3);
+    assert_eq!(content[0]["type"], "text");
+    assert!(
+        content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("이미지와 메모를 비교해줘")
+    );
+    assert!(content[0]["text"].as_str().unwrap().contains("메모.txt"));
+    assert!(
+        content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("매출 표입니다.")
+    );
+    assert!(
+        content[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("참고 화면.jpg")
+    );
+    assert_eq!(content[2]["type"], "image_url");
+    assert_eq!(content[2]["image_url"]["url"], data_url.as_str());
+    assert!(body.get("tools").is_none());
+}
+
+#[test]
+fn invalid_attachment_roles_counts_sizes_and_image_urls_never_reach_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = LlamaClient::new(LlamaConfig {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        model: "local-test".into(),
+        timeout_secs: 1,
+    })
+    .unwrap();
+    let user = |attachments| ChatMessage {
+        role: ChatRole::User,
+        content: "질문".into(),
+        attachments,
+    };
+    let image_url = |url: String| Attachment {
+        name: "image.jpg".into(),
+        content: AttachmentContent::Image { data_url: url },
+        truncated: false,
+    };
+    let mut excessive_text = vec![user(vec![
+        attached_text(
+            "notes.txt",
+            &"x".repeat(6_000),
+            false
+        );
+        4
+    ])];
+    excessive_text.push(ChatMessage {
+        role: ChatRole::Assistant,
+        content: "x".repeat(8_000),
+        attachments: vec![],
+    });
+    excessive_text.push(user(vec![]));
+    let too_many_total: Vec<_> = (0..5)
+        .flat_map(|index| {
+            let message = user(vec![attached_text("note.txt", "a", false); 2]);
+            let mut pair = vec![message];
+            if index < 4 {
+                pair.push(ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: "확인".into(),
+                    attachments: vec![],
+                });
+            }
+            pair
+        })
+        .collect();
+    // Five individually valid bounded JPEG data URLs still exceed the combined image budget.
+    let mut jpeg_bytes = vec![0u8; 1_400_000];
+    jpeg_bytes[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+    let length = jpeg_bytes.len();
+    jpeg_bytes[length - 2..].copy_from_slice(&[0xff, 0xd9]);
+    let large_image = image_url(format!(
+        "data:image/jpeg;base64,{}",
+        STANDARD.encode(jpeg_bytes)
+    ));
+    let excessive_images = vec![
+        user(vec![large_image.clone(); 3]),
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: "확인".into(),
+            attachments: vec![],
+        },
+        user(vec![large_image; 2]),
+    ];
+    let invalid_histories = vec![
+        vec![user(vec![attached_text(
+            "notes.txt",
+            &"x".repeat(6_001),
+            false,
+        )])],
+        vec![user(vec![attached_text("note.txt", "a", false); 5])],
+        vec![user(vec![image_url(
+            "https://example.com/image.jpg".into(),
+        )])],
+        vec![user(vec![image_url(
+            "data:image/png;base64,iVBORw0K".into(),
+        )])],
+        vec![user(vec![image_url(
+            "data:image/jpeg;base64,not-base64".into(),
+        )])],
+        vec![user(vec![image_url(
+            "data:image/jpeg;base64,bm90LWpwZWc=".into(),
+        )])],
+        vec![user(vec![image_url(format!(
+            "data:image/jpeg;base64,{}",
+            "A".repeat(2 * 1024 * 1024)
+        ))])],
+        vec![
+            user(vec![]),
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "확인".into(),
+                attachments: vec![attached_text("note.txt", "a", false)],
+            },
+            user(vec![]),
+        ],
+        excessive_text,
+        too_many_total,
+        excessive_images,
+    ];
+    for history in invalid_histories {
+        let error = client.chat("{}", &history).unwrap_err().to_string();
+        assert!(
+            !error.contains("대화 요청에 실패"),
+            "request escaped validation: {error}"
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
 }

@@ -27,8 +27,6 @@ const BORDER_STRONG: Color32 = Color32::from_rgb(202, 212, 225);
 const TEXT: Color32 = Color32::from_rgb(52, 68, 95);
 const MUTED: Color32 = Color32::from_rgb(91, 107, 130);
 const ACCENT: Color32 = Color32::from_rgb(0, 122, 86);
-const BRAND: Color32 = ACCENT;
-const GREEN_INK: Color32 = Color32::WHITE;
 const SELECTED: Color32 = Color32::from_rgb(224, 251, 241);
 const LAVENDER: Color32 = Color32::from_rgb(151, 71, 255);
 const WARM: Color32 = Color32::from_rgb(157, 101, 0);
@@ -432,7 +430,7 @@ impl Desktop {
             .show_animated(ctx, !self.workspace_collapsed, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 panel_icons::panel_header(ui, |ui| {
-                    panel_icons::title(ui, Icon::Settings, "설정");
+                    panel_icons::title(ui, "설정");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if panel_icons::panel_button(ui, false, false).clicked() {
                             self.workspace_collapsed = true;
@@ -624,105 +622,198 @@ impl Desktop {
             .show_animated(ctx, !self.workspace_collapsed, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 panel_icons::panel_header(ui, |ui| {
-                        panel_icons::title(ui, Icon::File, "파일");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if crate::panel_icons::panel_button(ui, false, false).clicked() {
-                                self.workspace_collapsed = true;
-                            }
-                        });
-                    });
-                egui::ScrollArea::vertical().id_salt("workspace-scroll").show(ui, |ui| {
-                egui::Frame::NONE.inner_margin(14.0).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    if let Some(document) = &self.document {
-                        card_frame().show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.add(egui::Label::new(RichText::new(&document.name)
-                                .size(13.5).family(semibold_family())).truncate())
-                                .on_hover_text(&document.name);
-                            ui.add_space(3.0);
-                            ui.label(RichText::new(format!("{}개 시트 · 원본 좌표 유지", document.pages.len()))
-                                .size(11.5).color(MUTED));
-                        });
-                        ui.add_space(8.0);
-                    }
-                    let add_file = ui.add_enabled_ui(!self.busy, |ui| {
-                        let response = ui.add(egui::Button::new("")
-                            .min_size(Vec2::new(ui.available_width(), 40.0))
-                            .fill(PANEL_ALT).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(6.0));
-                        response.widget_info(|| egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button, ui.is_enabled(), "파일 추가하기"));
-                        panel_icons::paint_icon(ui.painter(), egui::Rect::from_center_size(
-                            response.rect.left_center() + Vec2::new(20.0, 0.0), Vec2::splat(18.0)), Icon::FolderPlus, MUTED);
-                        ui.painter().text(response.rect.left_center() + Vec2::new(36.0, 0.0),
-                            Align2::LEFT_CENTER, "파일 추가하기", semibold_font(13.0), TEXT);
-                        response
-                    }).inner;
-                    if add_file.clicked() && let Some(path) = rfd::FileDialog::new().add_filter("Excel", &["xlsx", "xlsm"]).pick_file() {
-                        self.load(ctx, path);
-                    }
-                    ui.add_space(3.0);
-                    ui.label(RichText::new("XLSX · XLSM / 파일을 끌어 놓으세요").size(11.5).color(MUTED));
-                    ui.add_space(20.0);
-                    if let Some(document) = &self.document {
-                        ui.horizontal(|ui| {
-                            eyebrow(ui, "시트 탐색", MUTED);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { metadata_label(ui, &document.pages.len().to_string(), MUTED); });
-                        });
-                        ui.add_space(7.0);
-                        egui::ScrollArea::vertical().id_salt("sheet-list").max_height(235.0).show(ui, |ui| {
-                            for (index, page) in document.pages.iter().enumerate() {
-                                let selected = self.selected_page == index;
-                                let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 53.0), egui::Sense::click());
-                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &page.name));
-                                let painter = ui.painter();
-                                if response.hovered() {
-                                    painter.rect_filled(rect, 0.0, PANEL_ALT);
-                                }
-                                let icon = rect.min + Vec2::new(16.0, 18.0);
-                                panel_icons::paint_icon(painter, egui::Rect::from_center_size(icon, Vec2::splat(18.0)), Icon::Grid, if selected { ACCENT } else { MUTED });
-                                let sheet_font = if selected { semibold_font(13.5) } else { FontId::proportional(13.5) };
-                                painter.text(rect.min + Vec2::new(31.0, 18.0), Align2::LEFT_CENTER, fit_label(painter, &page.name, sheet_font.clone(), rect.width() - 40.0), sheet_font, if selected { TEXT } else { MUTED });
-                                if let Some(grid) = &page.grid {
-                                    painter.text(rect.min + Vec2::new(31.0, 37.0), Align2::LEFT_CENTER, format!("{} × {}{}", grid.rows, grid.cols, if page.hidden { " · 숨김" } else { "" }), FontId::proportional(11.5), MUTED);
-                                }
-                                if response.clicked() {
-                                    self.selected_page = index;
-                                    self.inspect_row = 1;
-                                    self.inspect_col = 1;
-                                    self.selected_table = self.result.as_ref().and_then(|r| r.tables.iter().find(|t| t.page_id == page.id)).map(|t| t.id.clone());
-                                    self.view = View::Structure;
-                                }
-                                response.on_hover_text(&page.name);
-                            }
-                        });
-                    }
-                    if self.view == View::Structure {
-                        self.source_tools(ui);
-                    }
-                    ui.add_space(24.0);
-                    ui.separator();
-                    ui.add_space(18.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Llama").size(12.0).color(MUTED));
-                        ui.label(RichText::new(if self.connected { "연결됨" } else { "연결 대기" })
-                            .size(12.0).color(if self.connected { ACCENT } else { MUTED }));
-                    });
-                    ui.add_space(16.0);
-                    if self.analyzing {
-                        if ui.add_enabled(!self.cancel.load(Ordering::Relaxed), egui::Button::new("분석 취소").min_size(Vec2::new(ui.available_width(), 42.0))).clicked() {
-                            self.cancel.store(true, Ordering::Relaxed);
-                            self.status = "취소를 요청했습니다. 현재 Llama 응답을 기다립니다 (최대 180초).".into();
+                    panel_icons::title(ui, "파일");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::panel_icons::panel_button(ui, false, false).clicked() {
+                            self.workspace_collapsed = true;
                         }
-                        ui.label(RichText::new("진행 중인 요청은 응답 또는 제한 시간까지 기다립니다.").size(11.5).color(MUTED));
-                    } else if ui.add_enabled(!self.busy && self.document.is_some() && !self.model.trim().is_empty(),
-                        egui::Button::new(RichText::new("전체 시트 분석하기").family(semibold_family()).color(GREEN_INK))
-                            .fill(BRAND).corner_radius(5.0).min_size(Vec2::new(ui.available_width(), 43.0))
-                    ).clicked() { self.start(ctx); }
-                    ui.add_space(18.0);
-                    ui.label(RichText::new("문서 → 구조 → 관계").size(11.5).color(MUTED));
+                    });
                 });
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("workspace-scroll")
+                    .show(ui, |ui| {
+                        egui::Frame::NONE.inner_margin(14.0).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            if let Some(document) = &self.document {
+                                card_frame().show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&document.name)
+                                                .size(13.5)
+                                                .family(semibold_family()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&document.name);
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}개 시트 · 원본 좌표 유지",
+                                            document.pages.len()
+                                        ))
+                                        .size(11.5)
+                                        .color(MUTED),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                            }
+                            let add_file = ui
+                                .add_enabled_ui(!self.busy, |ui| {
+                                    let response = ui.add(
+                                        egui::Button::new("")
+                                            .min_size(Vec2::new(ui.available_width(), 40.0))
+                                            .fill(PANEL_ALT)
+                                            .stroke(Stroke::new(1.0_f32, BORDER))
+                                            .corner_radius(6.0),
+                                    );
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            ui.is_enabled(),
+                                            "파일 추가하기",
+                                        )
+                                    });
+                                    let label_font = semibold_font(13.0);
+                                    let label_width = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            "파일 추가하기".to_owned(),
+                                            label_font.clone(),
+                                            TEXT,
+                                        )
+                                        .size()
+                                        .x;
+                                    let group_start = response.rect.center()
+                                        - Vec2::new((18.0 + 8.0 + label_width) / 2.0, 0.0);
+                                    panel_icons::paint_icon(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            group_start + Vec2::new(9.0, 0.0),
+                                            Vec2::splat(18.0),
+                                        ),
+                                        Icon::FolderPlus,
+                                        MUTED,
+                                    );
+                                    ui.painter().text(
+                                        group_start + Vec2::new(26.0, 0.0),
+                                        Align2::LEFT_CENTER,
+                                        "파일 추가하기",
+                                        label_font,
+                                        TEXT,
+                                    );
+                                    response
+                                })
+                                .inner;
+                            if add_file.clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Excel", &["xlsx", "xlsm"])
+                                    .pick_file()
+                            {
+                                self.load(ctx, path);
+                            }
+                            if let Some(document) = &self.document {
+                                ui.add_space((12.0 - ui.spacing().item_spacing.y).max(0.0));
+                                ui.horizontal(|ui| {
+                                    eyebrow(ui, "시트 탐색", MUTED);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            metadata_label(
+                                                ui,
+                                                &document.pages.len().to_string(),
+                                                MUTED,
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(7.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("sheet-list")
+                                    .max_height(235.0)
+                                    .show(ui, |ui| {
+                                        for (index, page) in document.pages.iter().enumerate() {
+                                            let selected = self.selected_page == index;
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 53.0),
+                                                egui::Sense::click(),
+                                            );
+                                            response.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::WidgetType::Button,
+                                                    ui.is_enabled(),
+                                                    &page.name,
+                                                )
+                                            });
+                                            let painter = ui.painter();
+                                            if response.hovered() {
+                                                painter.rect_filled(rect, 0.0, PANEL_ALT);
+                                            }
+                                            let icon = rect.min + Vec2::new(16.0, 18.0);
+                                            panel_icons::paint_icon(
+                                                painter,
+                                                egui::Rect::from_center_size(
+                                                    icon,
+                                                    Vec2::splat(18.0),
+                                                ),
+                                                Icon::Grid,
+                                                if selected { ACCENT } else { MUTED },
+                                            );
+                                            let sheet_font = if selected {
+                                                semibold_font(13.5)
+                                            } else {
+                                                FontId::proportional(13.5)
+                                            };
+                                            painter.text(
+                                                rect.min + Vec2::new(31.0, 18.0),
+                                                Align2::LEFT_CENTER,
+                                                fit_label(
+                                                    painter,
+                                                    &page.name,
+                                                    sheet_font.clone(),
+                                                    rect.width() - 40.0,
+                                                ),
+                                                sheet_font,
+                                                if selected { TEXT } else { MUTED },
+                                            );
+                                            if let Some(grid) = &page.grid {
+                                                painter.text(
+                                                    rect.min + Vec2::new(31.0, 37.0),
+                                                    Align2::LEFT_CENTER,
+                                                    format!(
+                                                        "{} × {}{}",
+                                                        grid.rows,
+                                                        grid.cols,
+                                                        if page.hidden { " · 숨김" } else { "" }
+                                                    ),
+                                                    FontId::proportional(11.5),
+                                                    MUTED,
+                                                );
+                                            }
+                                            if response.clicked() {
+                                                self.selected_page = index;
+                                                self.inspect_row = 1;
+                                                self.inspect_col = 1;
+                                                self.selected_table = self
+                                                    .result
+                                                    .as_ref()
+                                                    .and_then(|r| {
+                                                        r.tables
+                                                            .iter()
+                                                            .find(|t| t.page_id == page.id)
+                                                    })
+                                                    .map(|t| t.id.clone());
+                                                self.view = View::Structure;
+                                            }
+                                            response.on_hover_text(&page.name);
+                                        }
+                                    });
+                            }
+                            if self.view == View::Structure {
+                                self.source_tools(ui);
+                            }
+                        });
+                    });
             });
     }
 
@@ -1370,11 +1461,12 @@ impl Desktop {
         egui::SidePanel::left("toolrail")
             .resizable(false)
             .exact_width(56.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(14, 6)),
-            )
+            .frame(egui::Frame::NONE.fill(PANEL).inner_margin(egui::Margin {
+                left: 14,
+                right: 14,
+                top: 6,
+                bottom: 14,
+            }))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 for (view, label, icon) in [
@@ -1493,13 +1585,29 @@ impl eframe::App for Desktop {
             self.sidebar(ctx);
         }
         self.workspace_restore(ctx);
-        self.chat.show(
+        let chat_actions = self.chat.show(
             ctx,
-            &self.endpoint,
-            &self.model,
+            crate::chat::ChatModelConfig {
+                endpoint: &self.endpoint,
+                selected: &mut self.model,
+                available: &self.models,
+                refreshing: self.busy,
+                analyzing: self.analyzing,
+                cancelling: self.cancel.load(Ordering::Relaxed),
+            },
             self.document.as_ref(),
             self.result.as_ref(),
         );
+        if chat_actions.refresh_models && !self.busy {
+            self.connect(ctx);
+        }
+        if chat_actions.analyze {
+            self.start(ctx);
+        }
+        if chat_actions.cancel {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.status = "취소를 요청했습니다. 현재 Llama 응답을 기다립니다 (최대 180초).".into();
+        }
         let source_canvas = self.view == View::Structure
             && self
                 .document

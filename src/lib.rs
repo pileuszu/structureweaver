@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod charts;
 pub mod chat;
+pub mod chat_attachments;
 pub mod conditional;
 mod conditional_icons;
 pub mod domain;

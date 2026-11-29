@@ -1,5 +1,6 @@
 //! Independent local-model conversation; document data stays read-only.
 use crate::{
+    chat_attachments::{Attachment, MAX_ATTACHMENTS},
     domain::{Analysis, Document},
     llama::{ChatMessage, ChatRole, LlamaClient, LlamaConfig},
     panel_icons::{self, Icon},
@@ -20,6 +21,24 @@ const ACCENT: Color32 = Color32::from_rgb(0, 122, 86);
 const WARM: Color32 = Color32::from_rgb(157, 101, 0);
 const CONTEXT_LIMIT: usize = 24_000;
 
+pub struct ChatModelConfig<'a> {
+    pub endpoint: &'a str,
+    pub selected: &'a mut String,
+    pub available: &'a [String],
+    pub refreshing: bool,
+    pub analyzing: bool,
+    pub cancelling: bool,
+}
+
+#[derive(Default)]
+pub struct ChatActions {
+    pub refresh_models: bool,
+    pub analyze: bool,
+    pub cancel: bool,
+}
+
+type AttachmentResults = Vec<Result<Attachment, String>>;
+
 #[derive(Default)]
 pub struct ChatPanel {
     collapsed: bool,
@@ -32,17 +51,29 @@ pub struct ChatPanel {
     request_config: Option<(String, String)>,
     copied: Option<(usize, Instant)>,
     focus_composer: bool,
+    attachments: Vec<Attachment>,
+    attachment_job: Option<mpsc::Receiver<AttachmentResults>>,
+    attachment_error: Option<String>,
+    conversation_pruned: bool,
 }
 
 impl ChatPanel {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        endpoint: &str,
-        model: &str,
+        config: ChatModelConfig<'_>,
         document: Option<&Document>,
         analysis: Option<&Analysis>,
-    ) {
+    ) -> ChatActions {
+        let ChatModelConfig {
+            endpoint,
+            selected: model,
+            available: models,
+            refreshing,
+            analyzing,
+            cancelling,
+        } = config;
+        let mut actions = ChatActions::default();
         self.sync_document(document.map(|d| d.id.as_str()));
         if self.pending.is_some()
             && self
@@ -54,10 +85,10 @@ impl ChatPanel {
             self.error = Some("연결 설정이 변경되었습니다. 질문을 다시 보내세요.".into());
         }
         self.poll();
-        if self.pending.is_some() {
+        self.poll_attachments();
+        if self.pending.is_some() || self.attachment_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-
         if let Some((_, copied_at)) = self.copied {
             let elapsed = copied_at.elapsed();
             if elapsed >= Duration::from_millis(1600) {
@@ -72,122 +103,80 @@ impl ChatPanel {
             320.0
         };
         egui::SidePanel::right("agent-chat")
-            .resizable(false)
-            .exact_width(expanded_width)
+            .resizable(false).exact_width(expanded_width)
             .frame(egui::Frame::NONE.fill(Color32::WHITE))
             .show_animated(ctx, !self.collapsed, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 panel_icons::panel_header(ui, |ui| {
-                    if panel_icons::panel_button(ui, true, self.collapsed).clicked() {
-                        self.collapsed = !self.collapsed;
-                    }
-                    if !self.collapsed {
-                        panel_icons::title(ui, Icon::Chat, "에이전트 대화");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if panel_icons::icon_button(ui, Icon::Plus, "새 대화").clicked() {
-                                self.reset();
-                                self.focus_composer = true;
+                    if panel_icons::panel_button(ui, true, false).clicked() { self.collapsed = true; }
+                    panel_icons::title(ui, "에이전트 대화");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if panel_icons::icon_button(ui, Icon::NewChat, "새 대화").clicked() {
+                            self.reset(); self.focus_composer = true;
+                        }
+                    });
+                });
+                if self.collapsed { return; }
+                if let Some(document) = document {
+                    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let action_width = if analyzing { 72.0 } else { 84.0 };
+                            let file_width = (ui.available_width() - action_width - 8.0).max(30.0);
+                            ui.add_sized([file_width,28.0], egui::Label::new(RichText::new(&document.name).size(12.5)
+                                .family(egui::FontFamily::Name("Pretendard SemiBold".into())).color(TEXT))
+                                .truncate()).on_hover_text(&document.name);
+                            if analyzing {
+                                actions.cancel = ui.add_enabled(!cancelling, egui::Button::new("분석 취소").frame(false)
+                                    .min_size(Vec2::new(action_width,28.0))).clicked();
+                            } else {
+                                actions.analyze = ui.add_enabled(!refreshing && !model.trim().is_empty(), egui::Button::new(
+                                    RichText::new("전체 시트 분석").size(12.0).color(ACCENT)).frame(false)
+                                    .min_size(Vec2::new(action_width,28.0)))
+                                    .on_hover_text("모든 시트를 분석해 테이블과 ERD를 생성합니다.").clicked();
                             }
                         });
-                    }
-                });
-                if self.collapsed {
-                    return;
+                    });
                 }
 
-                if let Some(document) = document {
-                    egui::Frame::NONE
-                        .inner_margin(egui::Margin::symmetric(14, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
-                                panel_icons::paint_icon(ui.painter(), rect, Icon::File, MUTED);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&document.name)
-                                            .size(13.5)
-                                            .family(egui::FontFamily::Name(
-                                                "Pretendard SemiBold".into(),
-                                            ))
-                                            .color(TEXT),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&document.name);
+                // The composer owns its margins. The message viewport gets all remaining height.
+                let input_width = (ui.available_width() - 54.0).max(80.0);
+                let input_rows = ui.painter().layout(self.draft.clone(), FontId::proportional(13.0), TEXT, input_width)
+                    .rows.len().clamp(2, 5);
+                let input_height = input_rows as f32 * 20.0;
+                let attachment_height = self.attachments.len() as f32 * 32.0;
+                let loading_height = if self.attachment_job.is_some() { 28.0 } else { 0.0 };
+                let error_galley = self.attachment_error.as_ref().map(|error| ui.painter().layout(
+                    clip(error, 240), FontId::proportional(11.5), WARM, input_width));
+                let error_height = error_galley.as_ref().map_or(0.0, |galley| galley.size().y + 8.0);
+                // 14px sides/bottom, 8px top; 12x10 inner padding, 1px stroke, 8px row gap, 28px controls.
+                let composer_height = input_height + 80.0 + attachment_height + loading_height + error_height;
+                let body_height = (ui.available_height() - composer_height).max(1.0);
+                let mut retry = false;
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), body_height),
+                    egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_height(body_height);
+                    if self.messages.is_empty() && self.error.is_none() {
+                        let help = if document.is_some() { "시트 구조나 테이블 관계를 물어보세요." }
+                            else { "파일을 첨부하거나 문서를 열어 질문해 보세요." };
+                        let help_height = ui.painter().layout(help.into(), FontId::proportional(13.0), MUTED,
+                            (ui.available_width() - 28.0).max(1.0)).size().y;
+                        ui.add_space(((body_height - 26.0 - help_height) / 2.0).max(0.0));
+                        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 0)).show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("문서와 대화하세요").size(14.0).line_height(Some(20.0))
+                                    .family(egui::FontFamily::Name("Pretendard SemiBold".into())).color(TEXT));
+                                ui.add_space(6.0);
+                                ui.add(egui::Label::new(RichText::new(help).size(13.0).color(MUTED)).wrap());
                             });
                         });
-                }
-
-                // The input grows upward while messages keep the remaining space.
-                let input_width = (ui.available_width() - 30.0).max(80.0);
-                let input_rows = ui
-                    .painter()
-                    .layout(
-                        self.draft.clone(),
-                        FontId::proportional(13.0),
-                        TEXT,
-                        input_width,
-                    )
-                    .rows
-                    .len()
-                    .clamp(1, 5);
-                let input_height = input_rows as f32 * 20.0;
-                let composer_height = input_height + 64.0;
-                let body_height = (ui.available_height() - composer_height).max(60.0);
-                let mut retry = false;
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        egui::ScrollArea::vertical()
-                            .id_salt("agent-messages")
-                            .max_height((body_height - 16.0).max(1.0))
-                            .auto_shrink([false, false])
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                if self.messages.is_empty() {
-                                    ui.add_space(42.0);
-                                    ui.vertical_centered(|ui| {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            Vec2::splat(28.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        panel_icons::paint_icon(
-                                            ui.painter(),
-                                            rect,
-                                            Icon::Chat,
-                                            MUTED,
-                                        );
-                                        ui.add_space(10.0);
-                                        ui.label(
-                                            RichText::new("문서와 대화하세요")
-                                                .size(14.0)
-                                                .family(egui::FontFamily::Name(
-                                                    "Pretendard SemiBold".into(),
-                                                ))
-                                                .color(TEXT),
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(if document.is_some() {
-                                                    "시트 구조나 테이블 관계를 물어보세요."
-                                                } else {
-                                                    "파일을 추가해 문서에 대해 질문해 보세요."
-                                                })
-                                                .size(13.0)
-                                                .line_height(Some(20.0))
-                                                .color(MUTED),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                }
+                    } else {
+                        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            egui::ScrollArea::vertical().id_salt("agent-messages")
+                                .max_height((body_height - 16.0).max(1.0)).auto_shrink([false, false])
+                                .stick_to_bottom(true).show(ui, |ui| {
                                 for (index, message) in self.messages.iter().enumerate() {
-                                    let copied = self
-                                        .copied
-                                        .is_some_and(|(copied_index, _)| copied_index == index);
+                                    let copied = self.copied.is_some_and(|(i, _)| i == index);
                                     if message_view(ui, message, copied) {
                                         ui.ctx().copy_text(message.content.clone());
                                         self.copied = Some((index, Instant::now()));
@@ -195,135 +184,84 @@ impl ChatPanel {
                                     ui.add_space(12.0);
                                 }
                                 if self.pending.is_some() {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new("답변을 작성하고 있어요…")
-                                                .size(12.0)
-                                                .color(MUTED),
-                                        );
-                                    });
+                                    ui.horizontal(|ui| { ui.spinner(); ui.label(RichText::new("답변을 작성하고 있어요…").size(12.0).color(MUTED)); });
                                 }
                                 if self.partial_context {
                                     ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new("문서가 커서 일부 내용만 참고했습니다.")
-                                            .size(11.5)
-                                            .color(MUTED),
-                                    );
+                                    ui.label(RichText::new("문서·첨부·이전 대화의 일부만 참고했습니다.").size(11.5).color(MUTED));
                                 }
                                 if let Some(error) = &self.error {
                                     ui.add_space(10.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(error).size(12.0).color(WARM),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if self
-                                        .messages
-                                        .last()
-                                        .is_some_and(|m| m.role == ChatRole::User)
-                                    {
-                                        retry = ui
-                                            .add_enabled(
-                                                self.pending.is_none() && !model.trim().is_empty(),
-                                                egui::Button::new("다시 시도"),
-                                            )
-                                            .clicked();
+                                    ui.add(egui::Label::new(RichText::new(error).size(12.0).color(WARM)).wrap());
+                                    if self.messages.last().is_some_and(|m| m.role == ChatRole::User) {
+                                        retry = ui.add_enabled(self.pending.is_none() && !model.trim().is_empty(), egui::Button::new("다시 시도")).clicked();
                                     }
                                 }
                             });
-                    });
+                        });
+                    }
+                });
 
                 let mut send = false;
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(4, 6))
-                    .show(ui, |ui| {
-                        let composer_id = ui.make_persistent_id("agent-composer");
-                        let focused = ui.memory(|memory| memory.has_focus(composer_id));
-                        egui::Frame::NONE
-                            .fill(Color32::WHITE)
-                            .stroke(Stroke::new(1.0_f32, if focused { ACCENT } else { BORDER }))
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                let input = egui::ScrollArea::vertical()
-                                    .id_salt("agent-composer-scroll")
-                                    .max_height(input_height)
-                                    .min_scrolled_height(input_height)
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::TextEdit::multiline(&mut self.draft)
-                                                .id(composer_id)
-                                                .frame(false)
-                                                .margin(0.0)
-                                                .font(FontId::proportional(13.0))
-                                                .text_color(TEXT)
-                                                .hint_text("메시지를 입력하세요")
-                                                .char_limit(2_000)
-                                                .desired_rows(1)
-                                                .desired_width(f32::INFINITY),
-                                        )
-                                    })
-                                    .inner;
-                                if self.focus_composer {
-                                    input.request_focus();
-                                    self.focus_composer = false;
-                                }
-                                let shortcut = input.has_focus()
-                                    && ui.input_mut(|i| {
-                                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                                    });
-                                let can_send = self.pending.is_none()
-                                    && !model.trim().is_empty()
-                                    && !self.draft.trim().is_empty();
-                                send = shortcut && can_send;
-                                ui.horizontal(|ui| {
-                                    let model_width = (ui.available_width() - 36.0).max(1.0);
-                                    let model_name = if model.trim().is_empty() {
-                                        "모델 미선택"
-                                    } else {
-                                        model.rsplit('/').next().unwrap_or(model)
-                                    };
-                                    ui.add_sized(
-                                        [model_width, 28.0],
-                                        egui::Label::new(
-                                            RichText::new(model_name).size(12.0).color(MUTED),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(
-                                        if model.trim().is_empty() {
-                                            "왼쪽 하단 설정에서 모델을 선택하세요."
-                                        } else {
-                                            model
-                                        },
-                                    );
-                                    if send_button(ui, can_send).clicked() {
-                                        send = true;
-                                    }
-                                });
+                let mut pick_attachments = false;
+                egui::Frame::NONE.inner_margin(egui::Margin { left:14, right:14, top:8, bottom:14 }).show(ui, |ui| {
+                    let composer_id = ui.make_persistent_id("agent-composer");
+                    let focused = ui.memory(|memory| memory.has_focus(composer_id));
+                    egui::Frame::NONE.fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0_f32, if focused { ACCENT } else { BORDER }))
+                        .corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let mut remove = None;
+                        for (index, attachment) in self.attachments.iter().enumerate() {
+                            if attachment_chip(ui, attachment, true) { remove = Some(index); }
+                            ui.add_space(4.0);
+                        }
+                        if let Some(index) = remove { self.attachments.remove(index); self.attachment_error = None; }
+                        if self.attachment_job.is_some() {
+                            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(),20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spinner(); ui.label(RichText::new("첨부 파일 읽는 중…").size(11.5).color(MUTED));
                             });
+                            ui.add_space(8.0);
+                        }
+                        if let Some(galley) = error_galley {
+                            ui.add(egui::Label::new(galley)); ui.add_space(8.0);
+                        }
+                        let input = egui::ScrollArea::vertical().id_salt("agent-composer-scroll")
+                            .max_height(input_height).min_scrolled_height(input_height).auto_shrink([false,false])
+                            .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut self.draft).id(composer_id)
+                                .frame(false).margin(0.0).font(FontId::proportional(13.0)).text_color(TEXT)
+                                .hint_text("에이전트에게 메시지 보내기").char_limit(2_000).desired_rows(2)
+                                .desired_width(f32::INFINITY))).inner;
+                        if self.focus_composer { input.request_focus(); self.focus_composer = false; }
+                        let shortcut = input.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+                        let can_send = self.pending.is_none() && self.attachment_job.is_none()
+                            && !model.trim().is_empty() && (!self.draft.trim().is_empty() || !self.attachments.is_empty());
+                        send = shortcut && can_send;
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            pick_attachments = ui.add_enabled_ui(self.attachment_job.is_none() && self.attachments.len() < MAX_ATTACHMENTS, |ui|
+                                panel_icons::icon_button(ui, Icon::Plus, "파일 첨부")
+                                    .on_hover_text("Excel · 텍스트 · CSV · PNG · JPEG / 최대 4개").clicked()).inner;
+                            let model_width = (ui.available_width() - 36.0).max(60.0);
+                            ui.add_enabled_ui(self.pending.is_none() && !refreshing, |ui| {
+                                actions.refresh_models |= model_selector(ui, model, models, model_width);
+                            });
+                            if send_button(ui, can_send).clicked() { send = true; }
+                        });
                     });
+                });
+                if pick_attachments { self.pick_attachments(ctx); }
                 if send {
-                    let content = std::mem::take(&mut self.draft).trim().to_owned();
-                    self.messages.push(ChatMessage {
-                        role: ChatRole::User,
-                        content,
-                    });
-                    // Keep the visible conversation bounded as well as each model request.
-                    if self.messages.len() > 100 {
-                        self.messages.drain(..self.messages.len() - 100);
-                        self.copied = None;
-                    }
+                    let mut content = std::mem::take(&mut self.draft).trim().to_owned();
+                    if content.is_empty() { content = "첨부 파일의 내용을 요약해 주세요.".into(); }
+                    self.messages.push(ChatMessage { role: ChatRole::User, content,
+                        attachments: std::mem::take(&mut self.attachments) });
+                    self.attachment_error = None;
+                    self.trim_conversation();
                 }
-                if send || retry {
-                    self.request(ctx, endpoint, model, document, analysis);
-                }
+                if send || retry { self.request(ctx, endpoint, model, document, analysis); }
             });
         if self.collapsed {
             let position = ctx.available_rect().right_top() + Vec2::new(-38.0, 6.0);
@@ -344,6 +282,72 @@ impl ChatPanel {
                         });
                 });
         }
+        actions
+    }
+
+    fn pick_attachments(&mut self, ctx: &egui::Context) {
+        let Some(paths) = rfd::FileDialog::new()
+            .set_title("대화에 파일 첨부")
+            .add_filter(
+                "지원하는 파일",
+                &[
+                    "xlsx", "xlsm", "txt", "md", "csv", "tsv", "json", "png", "jpg", "jpeg",
+                ],
+            )
+            .pick_files()
+        else {
+            return;
+        };
+        if paths.len() + self.attachments.len() > MAX_ATTACHMENTS {
+            self.attachment_error = Some("첨부는 한 메시지에 최대 4개까지 가능합니다.".into());
+            return;
+        }
+        self.attachment_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.attachment_job = Some(rx);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let results = paths
+                .into_iter()
+                .map(|path| {
+                    crate::chat_attachments::load(&path).map_err(|error| format!("{error:#}"))
+                })
+                .collect();
+            let _ = tx.send(results);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_attachments(&mut self) {
+        let result = self
+            .attachment_job
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(results) => Some(results),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(vec![Err("첨부 파일 읽기가 중단되었습니다.".into())])
+                }
+            });
+        if let Some(results) = result {
+            self.attachment_job = None;
+            let mut errors = Vec::new();
+            for result in results {
+                match result {
+                    Ok(attachment) if self.attachments.len() < MAX_ATTACHMENTS => {
+                        self.attachments.push(attachment)
+                    }
+                    Ok(_) => errors.push("첨부는 최대 4개까지 가능합니다.".into()),
+                    Err(error) => errors.push(error),
+                }
+            }
+            self.attachment_error = if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("\n"))
+            };
+            self.focus_composer = true;
+        }
     }
 
     fn sync_document(&mut self, id: Option<&str>) {
@@ -359,9 +363,32 @@ impl ChatPanel {
         self.request_config = None;
         self.messages.clear();
         self.draft.clear();
+        self.attachments.clear();
+        self.conversation_pruned = false;
+        self.attachment_job = None;
+        self.attachment_error = None;
         self.error = None;
         self.partial_context = false;
         self.copied = None;
+    }
+
+    fn trim_conversation(&mut self) {
+        let mut image_bytes: usize = self
+            .messages
+            .iter()
+            .flat_map(|m| &m.attachments)
+            .map(Attachment::image_len)
+            .sum();
+        while self.messages.len() > 100 || image_bytes > 24 * 1024 * 1024 {
+            let removed = self.messages.remove(0);
+            image_bytes -= removed
+                .attachments
+                .iter()
+                .map(Attachment::image_len)
+                .sum::<usize>();
+            self.conversation_pruned = true;
+            self.copied = None;
+        }
     }
 
     fn poll(&mut self) {
@@ -380,6 +407,7 @@ impl ChatPanel {
                     self.messages.push(ChatMessage {
                         role: ChatRole::Assistant,
                         content,
+                        attachments: vec![],
                     });
                     self.error = None;
                 }
@@ -402,9 +430,17 @@ impl ChatPanel {
             .map(|m| m.content.as_str())
             .unwrap_or_default();
         let context = document_context(document, analysis, question);
-        self.partial_context = context.partial;
         self.error = None;
         let history = recent_history(&self.messages);
+        self.partial_context = context.partial
+            || self.conversation_pruned
+            || history.len() < self.messages.len()
+            || history.iter().map(|m| m.content.len()).sum::<usize>()
+                < self.messages.iter().map(|m| m.content.len()).sum::<usize>()
+            || history
+                .iter()
+                .flat_map(|m| &m.attachments)
+                .any(|a| a.truncated);
         let config = LlamaConfig {
             base_url: endpoint.to_owned(),
             model: model.to_owned(),
@@ -422,6 +458,157 @@ impl ChatPanel {
             ctx.request_repaint();
         });
     }
+}
+
+fn attachment_chip(ui: &mut egui::Ui, attachment: &Attachment, removable: bool) -> bool {
+    let mut removed = false;
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(247, 249, 252))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(6, 0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let width =
+                        (ui.available_width() - if removable { 32.0 } else { 0.0 }).max(1.0);
+                    let label = if attachment.truncated {
+                        format!("{} · 일부 발췌", attachment.name)
+                    } else {
+                        attachment.name.clone()
+                    };
+                    ui.add_sized(
+                        [width, 28.0],
+                        egui::Label::new(RichText::new(label).size(11.5).color(MUTED)).truncate(),
+                    )
+                    .on_hover_text(format!(
+                        "{}{}",
+                        attachment.name,
+                        if attachment.truncated {
+                            "\n문서가 길어 일부 내용만 전달합니다."
+                        } else {
+                            ""
+                        }
+                    ));
+                    if removable {
+                        removed = panel_icons::icon_button(
+                            ui,
+                            Icon::Close,
+                            &format!("{} 첨부 삭제", attachment.name),
+                        )
+                        .clicked();
+                    }
+                },
+            );
+        });
+    removed
+}
+
+fn model_selector(ui: &mut egui::Ui, selected: &mut String, models: &[String], width: f32) -> bool {
+    let mut refresh = false;
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 28.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().button_padding = Vec2::new(4.0, 4.0);
+            ui.spacing_mut().interact_size.y = 28.0;
+            let visuals = &mut ui.visuals_mut().widgets.inactive;
+            visuals.bg_fill = Color32::TRANSPARENT;
+            visuals.weak_bg_fill = Color32::TRANSPARENT;
+            visuals.bg_stroke = Stroke::NONE;
+            ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+            ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
+            let response = egui::ComboBox::from_id_salt("chat-model-selector")
+                .width(width)
+                .height(250.0)
+                .selected_text(
+                    RichText::new(if selected.is_empty() {
+                        "모델 선택"
+                    } else {
+                        selected.as_str()
+                    })
+                    .font(FontId::proportional(12.5))
+                    .color(MUTED),
+                )
+                .truncate()
+                .icon(|ui, rect, _, _, _| {
+                    panel_icons::paint_icon(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+                        Icon::ChevronDown,
+                        MUTED,
+                    )
+                })
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(width.max(220.0));
+                    ui.set_max_width(320.0);
+                    let mut choices = models.to_vec();
+                    if !selected.is_empty() && !choices.contains(selected) {
+                        choices.insert(0, selected.clone());
+                    }
+                    if choices.is_empty() {
+                        ui.label(
+                            RichText::new("Llama 모델 목록을 불러오세요.")
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    }
+                    for model in choices {
+                        let current = *selected == model;
+                        let label = RichText::new(&model).size(12.5).color(if current {
+                            ACCENT
+                        } else {
+                            TEXT
+                        });
+                        if ui
+                            .add(
+                                egui::Button::new(if current { label.underline() } else { label })
+                                    .frame(false)
+                                    .wrap_mode(egui::TextWrapMode::Truncate)
+                                    .min_size(Vec2::new(ui.available_width(), 28.0)),
+                            )
+                            .on_hover_text(&model)
+                            .clicked()
+                        {
+                            *selected = model;
+                            ui.memory_mut(|memory| memory.close_popup());
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .add(egui::Button::new("모델 목록 새로고침").frame(false))
+                        .clicked()
+                    {
+                        refresh = true;
+                        ui.memory_mut(|memory| memory.close_popup());
+                    }
+                })
+                .response;
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::ComboBox,
+                    ui.is_enabled(),
+                    format!(
+                        "모델 선택: {}",
+                        if selected.is_empty() {
+                            "미선택"
+                        } else {
+                            selected.as_str()
+                        }
+                    ),
+                )
+            });
+            response.on_hover_text(if selected.is_empty() {
+                "Llama 모델 선택"
+            } else {
+                selected
+            });
+        },
+    );
+    refresh
 }
 
 fn message_view(ui: &mut egui::Ui, message: &ChatMessage, copied: bool) -> bool {
@@ -445,6 +632,10 @@ fn message_view(ui: &mut egui::Ui, message: &ChatMessage, copied: bool) -> bool 
         }
     });
     ui.add_space(2.0);
+    for attachment in &message.attachments {
+        attachment_chip(ui, attachment, false);
+        ui.add_space(4.0);
+    }
     let text = RichText::new(&message.content)
         .size(13.0)
         .line_height(Some(20.0))
@@ -522,34 +713,47 @@ fn send_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
 }
 
 fn recent_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    let mut bytes = 0;
-    let mut recent = Vec::new();
+    let mut attachment_text = 0;
+    let mut image_bytes = 0;
+    let mut attachment_count = 0;
+    let mut recent: Vec<ChatMessage> = Vec::new();
     for message in messages.iter().rev().take(24) {
-        // A failed request can leave consecutive user turns. Keep the latest one
-        // so strict local chat templates still receive alternating roles.
-        if recent
-            .last()
-            .is_some_and(|m: &ChatMessage| m.role == message.role)
-        {
+        if recent.last().is_some_and(|m| m.role == message.role) {
             continue;
         }
-        let content = clip(&message.content, 8_000);
-        if bytes + content.len() > 32_000 {
+        let text_size: usize = message.attachments.iter().map(Attachment::text_len).sum();
+        let image_size: usize = message.attachments.iter().map(Attachment::image_len).sum();
+        // Reserve at least 8KB for the latest question and preceding turn text.
+        if attachment_text + text_size > 24_000
+            || image_bytes + image_size > 8 * 1024 * 1024
+            || attachment_count + message.attachments.len() > 8
+        {
             break;
         }
-        bytes += content.len();
-        recent.push(ChatMessage {
-            role: message.role,
-            content,
-        });
+        attachment_text += text_size;
+        image_bytes += image_size;
+        attachment_count += message.attachments.len();
+        recent.push(message.clone());
+    }
+    if recent.last().is_some_and(|m| m.role == ChatRole::Assistant) {
+        recent.pop();
+    }
+    // Preserve attachment data on follow-up questions; shorten older prose first.
+    let mut budget = 32_000 - attachment_text;
+    let count = recent.len();
+    for (index, message) in recent.iter_mut().enumerate() {
+        let remaining = count - index;
+        let allowance = if index == 0 {
+            budget
+                .saturating_sub(3 * remaining.saturating_sub(1))
+                .min(8_000)
+        } else {
+            (budget / remaining).min(8_000)
+        };
+        message.content = clip(&message.content, allowance);
+        budget -= message.content.len();
     }
     recent.reverse();
-    if recent
-        .first()
-        .is_some_and(|m| m.role == ChatRole::Assistant)
-    {
-        recent.remove(0);
-    }
     recent
 }
 
@@ -738,6 +942,7 @@ mod tests {
     fn history_keeps_latest_question_with_utf8_and_a_bounded_budget() {
         let messages: Vec<_> = (0..80)
             .map(|i| ChatMessage {
+                attachments: vec![],
                 role: if i % 2 == 0 {
                     ChatRole::Assistant
                 } else {
@@ -800,6 +1005,7 @@ mod tests {
         panel.messages.push(ChatMessage {
             role: ChatRole::User,
             content: "old question".into(),
+            attachments: vec![],
         });
         panel.sync_document(Some("new"));
         assert!(tx.send(Ok("old answer".into())).is_err());
@@ -807,5 +1013,102 @@ mod tests {
         assert!(panel.collapsed);
         assert!(panel.pending.is_none());
         assert!(panel.messages.is_empty());
+    }
+    #[test]
+    fn followup_keeps_attachment_with_its_original_user_turn_and_respects_budget() {
+        use crate::chat_attachments::AttachmentContent;
+        let file = Attachment {
+            name: "notes.txt".into(),
+            content: AttachmentContent::Text("첨부 근거".into()),
+            truncated: false,
+        };
+        let messages = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "읽어줘".into(),
+                attachments: vec![file],
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "확인했어요".into(),
+                attachments: vec![],
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "더 설명해줘".into(),
+                attachments: vec![],
+            },
+        ];
+        let history = recent_history(&messages);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].attachments[0].name, "notes.txt");
+        assert!(history[2].attachments.is_empty());
+        let mut many = Vec::new();
+        for _ in 0..10 {
+            many.extend(messages.clone());
+        }
+        let history = recent_history(&many);
+        assert!(history.iter().flat_map(|m| &m.attachments).count() <= 8);
+        assert!(history.windows(2).all(|m| m[0].role != m[1].role));
+        assert_eq!(history.first().unwrap().role, ChatRole::User);
+        assert_eq!(history.last().unwrap().content, "더 설명해줘");
+    }
+
+    #[test]
+    fn document_switch_discards_pending_attachments_and_draft() {
+        let mut panel = ChatPanel::default();
+        panel.sync_document(Some("a"));
+        let (tx, rx) = mpsc::channel();
+        panel.attachment_job = Some(rx);
+        panel.draft = "이전 문서 질문".into();
+        panel.sync_document(Some("b"));
+        assert!(tx.send(vec![]).is_err());
+        assert!(panel.draft.is_empty());
+        assert!(panel.attachments.is_empty());
+        assert!(panel.attachment_job.is_none());
+    }
+    #[test]
+    fn large_file_followup_shortens_prose_before_discarding_attachments() {
+        use crate::chat_attachments::AttachmentContent;
+        let files = (0..4)
+            .map(|i| Attachment {
+                name: format!("{i}.txt"),
+                content: AttachmentContent::Text("x".repeat(6000)),
+                truncated: false,
+            })
+            .collect();
+        let messages = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "질문".repeat(1000),
+                attachments: files,
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "응답".repeat(3000),
+                attachments: vec![],
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "후속질문".repeat(500),
+                attachments: vec![],
+            },
+        ];
+        let history = recent_history(&messages);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].attachments.len(), 4);
+        assert_eq!(history[2].content, messages[2].content);
+        let bytes: usize = history
+            .iter()
+            .map(|m| {
+                m.content.len()
+                    + m.attachments
+                        .iter()
+                        .map(Attachment::text_len)
+                        .sum::<usize>()
+            })
+            .sum();
+        assert!(bytes <= 32000);
+        assert!(history[1].content.len() < messages[1].content.len());
     }
 }

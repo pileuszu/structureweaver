@@ -14,14 +14,15 @@ const HOVER: Color32 = Color32::from_rgb(237, 242, 248);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Icon {
-    Chat,
-    File,
     Settings,
     Grid,
     Relations,
     Server,
     Model,
     Plus,
+    ChevronDown,
+    Close,
+    NewChat,
     Send,
     Copy,
     Check,
@@ -39,14 +40,15 @@ impl Icon {
     /// Codepoints pinned to the bundled Lucide static-font 1.81.0 release.
     fn glyph(self) -> char {
         let codepoint = match self {
-            Self::Chat => 57623,
-            Self::File => 58150,
             Self::Settings => 57684,
             Self::Grid => 58105,
             Self::Relations => 57637,
             Self::Server => 57683,
             Self::Model => 57513,
             Self::Plus => 57661,
+            Self::ChevronDown => 57453,
+            Self::Close => 57778,
+            Self::NewChat => 57714,
             Self::Send => 57418,
             Self::Copy => 57502,
             Self::Check => 57452,
@@ -161,11 +163,7 @@ pub fn panel_header<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) 
     response.inner
 }
 
-pub fn title(ui: &mut egui::Ui, icon: Icon, text: &str) {
-    let previous_spacing = ui.spacing().item_spacing.x;
-    ui.spacing_mut().item_spacing.x = 7.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-    paint_icon(ui.painter(), rect, icon, MUTED);
+pub fn title(ui: &mut egui::Ui, text: &str) {
     let font = FontId::new(14.0, FontFamily::Name("Pretendard SemiBold".into()));
     let width = ui
         .painter()
@@ -176,7 +174,6 @@ pub fn title(ui: &mut egui::Ui, icon: Icon, text: &str) {
         Vec2::new(width.min(ui.available_width()).max(0.0), 20.0),
         egui::Label::new(RichText::new(text).font(font).color(TEXT)).truncate(),
     );
-    ui.spacing_mut().item_spacing.x = previous_spacing;
 }
 
 #[cfg(test)]
@@ -189,14 +186,15 @@ mod tests {
         let codepoints: std::collections::HashMap<String, u32> =
             serde_json::from_str(include_str!("../assets/icons/lucide/codepoints.json")).unwrap();
         for (icon, name) in [
-            (Icon::Chat, "message-square"),
-            (Icon::File, "file-spreadsheet"),
             (Icon::Settings, "settings"),
             (Icon::Grid, "table-2"),
             (Icon::Relations, "network"),
             (Icon::Server, "server"),
             (Icon::Model, "cpu"),
             (Icon::Plus, "plus"),
+            (Icon::ChevronDown, "chevron-down"),
+            (Icon::Close, "x"),
+            (Icon::NewChat, "square-pen"),
             (Icon::Send, "arrow-up"),
             (Icon::Copy, "copy"),
             (Icon::Check, "check"),

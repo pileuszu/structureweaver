@@ -1,5 +1,4 @@
 {
-  "message-square": 57623,
   "file-spreadsheet": 58150,
   "settings": 57684,
   "table-2": 58105,
@@ -7,11 +6,12 @@
   "server": 57683,
   "cpu": 57513,
   "plus": 57661,
+  "chevron-down": 57453,
+  "x": 57778,
+  "square-pen": 57714,
   "arrow-up": 57418,
   "copy": 57502,
   "check": 57452,
-  "chevron-left": 57454,
-  "chevron-right": 57455,
   "panel-left-close": 57884,
   "panel-left-open": 57885,
   "panel-right-close": 58418,
@@ -19,6 +19,5 @@
   "minus": 57628,
   "maximize": 57618,
   "download": 57522,
-  "folder-plus": 57561,
-  "circle-help": 57474
+  "folder-plus": 57561
 }
