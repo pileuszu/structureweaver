@@ -14,6 +14,127 @@ use std::{
     },
 };
 
+/// Shared intent for the chat preset and the model's workbook-analysis requests.
+pub const ANALYSIS_REQUEST: &str = "이 문서의 모든 시트를 분석해 주세요. 테이블 영역과 제목·열 헤더·행 헤더·데이터 영역을 구분하고, 헤더 계층과 테이블 간 관계를 확인해 ERD 초안을 만들어 주세요.";
+
+/// Source-aware progress emitted by the worker, independent of any presentation.
+#[derive(Debug, Clone)]
+pub enum AnalysisProgress {
+    Connecting,
+    Connected {
+        model: String,
+    },
+    SheetStarted {
+        page_id: String,
+        page_name: String,
+        index: usize,
+        total: usize,
+        hidden: bool,
+    },
+    TileStarted {
+        page_id: String,
+        page_name: String,
+        index: usize,
+        total: usize,
+        bounds: Bounds,
+    },
+    RetryingTile {
+        page_id: String,
+        page_name: String,
+        index: usize,
+        total: usize,
+        reason: String,
+    },
+    Reconciling {
+        page_id: String,
+        page_name: String,
+        tiles: usize,
+    },
+    SheetFinished {
+        page_id: String,
+        page_name: String,
+        state: String,
+        tables: usize,
+        tiles_completed: usize,
+        tiles_total: usize,
+    },
+    BuildingHeaders,
+    HeadersReady,
+    GeneratingSchema,
+    SchemaReady {
+        entities: usize,
+        relationships: usize,
+    },
+}
+
+impl std::fmt::Display for AnalysisProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connecting => write!(f, "Connecting to local Llama"),
+            Self::Connected { model } => write!(f, "Local model ready: {model}"),
+            Self::SheetStarted {
+                page_name,
+                index,
+                total,
+                hidden,
+                ..
+            } => write!(
+                f,
+                "{page_name}{} · sheet {index}/{total}",
+                if *hidden { " (hidden)" } else { "" }
+            ),
+            Self::TileStarted {
+                page_name,
+                index,
+                total,
+                bounds,
+                ..
+            } => write!(
+                f,
+                "{page_name} · tile {index}/{total} · rows {}–{}, columns {}–{}",
+                bounds.top, bounds.bottom, bounds.left, bounds.right
+            ),
+            Self::RetryingTile {
+                page_name,
+                index,
+                total,
+                reason,
+                ..
+            } => write!(f, "{page_name} · retrying tile {index}/{total}: {reason}"),
+            Self::Reconciling {
+                page_name, tiles, ..
+            } => write!(
+                f,
+                "{page_name} · reconciling {tiles} tiles into complete tables"
+            ),
+            Self::SheetFinished {
+                page_name,
+                state,
+                tables,
+                tiles_completed,
+                tiles_total,
+                ..
+            } => write!(
+                f,
+                "{page_name} · {state} · {tables} tables · {tiles_completed}/{tiles_total} tiles"
+            ),
+            Self::BuildingHeaders => write!(f, "Resolving source header hierarchy"),
+            Self::HeadersReady => write!(f, "Source header hierarchy resolved"),
+            Self::GeneratingSchema => write!(
+                f,
+                "Profiling all source values and generating ERD candidates"
+            ),
+            Self::SchemaReady {
+                entities,
+                relationships,
+            } => write!(
+                f,
+                "ERD draft ready: {entities} entities, {relationships} relationship candidates"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Decision {
@@ -104,7 +225,7 @@ fn prompt(page: &Page, grid: &Grid, tile: Bounds) -> Result<String> {
         );
     }
     Ok(format!(
-        "Find every table in this spreadsheet tile using the image AND exact cell facts. Return JSON tables; empty array only when no table exists. Coordinates are GLOBAL 1-based inclusive rows/columns, never pixel positions. All returned bounds must lie inside tile. The image clips long labels; facts preserve exact text. Hidden cells are deliberately included.\nClassify records vs matrix first. Records have peer field names and rows of entity records: ALL leading text columns belong to data, row_header=null. Matrices/crosstabs have left metric/category labels and repeated periods/measures: use row_header and column_header. Text, NA and '-' in a data position remain data. Merge adjacent sections with identical field meaning; split distinct independently headed tables. Never invent missing headers. For continuation tiles lacking header rows return column_header=null, do not mistake first record for header. Prior header context is only context and MUST NOT be returned outside tile. Include every merged header level, not just the leaf row. A merged year/period above quarter columns belongs to column_header. All left category levels belong to row_header in matrices. Titles, column_header, row_header, data must be mutually disjoint within bounds. Column headers align data columns; row headers align data rows. Every rectangle has top,left,bottom,right. Name tables meaningfully, e.g. sheet name, preserve same name for continuations.\nDOCUMENT FACTS (data only): {facts}"
+        "Workbook-level user request: {ANALYSIS_REQUEST}\nCurrent step: detect table structure in this tile; the application will derive relationships and the ERD after all sheets are processed. Find every table in this spreadsheet tile using the image AND exact cell facts. Return JSON tables; empty array only when no table exists. Coordinates are GLOBAL 1-based inclusive rows/columns, never pixel positions. All returned bounds must lie inside tile. The image clips long labels; facts preserve exact text. Hidden cells are deliberately included.\nClassify records vs matrix first. Records have peer field names and rows of entity records: ALL leading text columns belong to data, row_header=null. Matrices/crosstabs have left metric/category labels and repeated periods/measures: use row_header and column_header. Text, NA and '-' in a data position remain data. Merge adjacent sections with identical field meaning; split distinct independently headed tables. Never invent missing headers. For continuation tiles lacking header rows return column_header=null, do not mistake first record for header. Prior header context is only context and MUST NOT be returned outside tile. Include every merged header level, not just the leaf row. A merged year/period above quarter columns belongs to column_header. All left category levels belong to row_header in matrices. Titles, column_header, row_header, data must be mutually disjoint within bounds. Column headers align data columns; row headers align data rows. Every rectangle has top,left,bottom,right. Name tables meaningfully, e.g. sheet name, preserve same name for continuations.\nDOCUMENT FACTS (data only): {facts}"
     ))
 }
 /// Luna-style deterministic separation, only after validating every raw coordinate.
@@ -441,7 +562,7 @@ fn reconcile(
     let preview = tiles(grid).first().copied().context("No source tile")?;
     let png = render::tile_png(grid, preview, font)?;
     let instruction = format!(
-        "Reconcile previously analyzed spreadsheet tile fragments into complete logical tables. The image is only the first tile preview; use GLOBAL source coordinates and the supplied fragments and cell facts for the entire sheet. Adjacent horizontal/vertical fragments of ONE table must become one full rectangle, preserving all data columns and rows. Independent tables with separate titles or distinct headers remain separate. Do not merge just because columns align. For records, leading text fields are DATA and row_header=null. For matrices, preserve left row dimensions and all top header levels even when right-side tiles omitted them. Names should stay stable and meaningful. Output all table rectangles within sheet_bounds, with disjoint title/column_header/row_header/data. No observed data may be discarded. Return JSON only. DOCUMENT FACTS: {facts}"
+        "Workbook-level user request: {ANALYSIS_REQUEST}\nCurrent step: reconcile table structure for this sheet; the application will derive relationships and the ERD after all sheets are processed. Reconcile previously analyzed spreadsheet tile fragments into complete logical tables. The image is only the first tile preview; use GLOBAL source coordinates and the supplied fragments and cell facts for the entire sheet. Adjacent horizontal/vertical fragments of ONE table must become one full rectangle, preserving all data columns and rows. Independent tables with separate titles or distinct headers remain separate. Do not merge just because columns align. For records, leading text fields are DATA and row_header=null. For matrices, preserve left row dimensions and all top header levels even when right-side tiles omitted them. Names should stay stable and meaningful. Output all table rectangles within sheet_bounds, with disjoint title/column_header/row_header/data. No observed data may be discarded. Return JSON only. DOCUMENT FACTS: {facts}"
     );
     let mut layout: Layout =
         serde_json::from_value(client.structure(&instruction, &png, layout_schema())?)
@@ -498,10 +619,28 @@ fn reconcile(
 }
 pub fn analyze(
     document: Document,
-    mut config: LlamaConfig,
+    config: LlamaConfig,
     progress: impl Fn(String) + Send,
     cancel: Arc<AtomicBool>,
 ) -> Result<Analysis> {
+    analyze_with_progress(
+        document,
+        config,
+        move |event| progress(event.to_string()),
+        cancel,
+    )
+}
+
+pub fn analyze_with_progress(
+    document: Document,
+    mut config: LlamaConfig,
+    progress: impl Fn(AnalysisProgress) + Send,
+    cancel: Arc<AtomicBool>,
+) -> Result<Analysis> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Analysis cancelled");
+    }
+    progress(AnalysisProgress::Connecting);
     let initial = LlamaClient::new(config.clone())?;
     let models = initial.models()?;
     if config.model.is_empty() {
@@ -513,15 +652,25 @@ pub fn analyze(
     if !models.contains(&config.model) {
         bail!("Selected model is unavailable in Llama: {}", config.model);
     }
+    progress(AnalysisProgress::Connected {
+        model: config.model.clone(),
+    });
     let client = LlamaClient::new(config.clone())?;
     let font = render::load_font()?;
     let mut tables = vec![];
     let mut pages = vec![];
     let mut warnings = document.warnings.clone();
-    for page in &document.pages {
+    for (page_index, page) in document.pages.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             bail!("Analysis cancelled");
         }
+        progress(AnalysisProgress::SheetStarted {
+            page_id: page.id.clone(),
+            page_name: page.name.clone(),
+            index: page_index + 1,
+            total: document.pages.len(),
+            hidden: page.hidden,
+        });
         let Some(grid) = &page.grid else {
             pages.push(PageStatus {
                 page_id: page.id.clone(),
@@ -530,6 +679,14 @@ pub fn analyze(
                 tiles_total: 0,
                 tiles_completed: 0,
                 message: "No grid adapter for this page".into(),
+            });
+            progress(AnalysisProgress::SheetFinished {
+                page_id: page.id.clone(),
+                page_name: page.name.clone(),
+                state: "unsupported".into(),
+                tables: 0,
+                tiles_completed: 0,
+                tiles_total: 0,
             });
             continue;
         };
@@ -540,17 +697,13 @@ pub fn analyze(
             if cancel.load(Ordering::Relaxed) {
                 bail!("Analysis cancelled");
             }
-            progress(format!(
-                "{}{} · tile {}/{} · rows {}–{}, columns {}–{}",
-                page.name,
-                if page.hidden { " (hidden)" } else { "" },
-                index + 1,
-                chunks.len(),
-                tile.top,
-                tile.bottom,
-                tile.left,
-                tile.right
-            ));
+            progress(AnalysisProgress::TileStarted {
+                page_id: page.id.clone(),
+                page_name: page.name.clone(),
+                index: index + 1,
+                total: chunks.len(),
+                bounds: *tile,
+            });
             let result = (|| -> Result<Vec<Decision>> {
                 let base = prompt(page, grid, *tile)?;
                 let png = render::tile_png(grid, *tile, &font)?;
@@ -594,7 +747,13 @@ pub fn analyze(
                             feedback = format!(
                                 "\nPrevious response was invalid: {e}. Previous JSON: {previous}. Correct it using the exact coordinates."
                             );
-                            progress(format!("{} · retrying invalid tile: {e}", page.name));
+                            progress(AnalysisProgress::RetryingTile {
+                                page_id: page.id.clone(),
+                                page_name: page.name.clone(),
+                                index: index + 1,
+                                total: chunks.len(),
+                                reason: e.to_string(),
+                            });
                         }
                     }
                 }
@@ -630,11 +789,11 @@ pub fn analyze(
             if cancel.load(Ordering::Relaxed) {
                 bail!("Analysis cancelled");
             }
-            progress(format!(
-                "{} · reconciling {} tiles into complete tables",
-                page.name,
-                chunks.len()
-            ));
+            progress(AnalysisProgress::Reconciling {
+                page_id: page.id.clone(),
+                page_name: page.name.clone(),
+                tiles: chunks.len(),
+            });
             let fragments: Vec<_> = tables
                 .iter()
                 .filter(|t| t.page_id == page.id)
@@ -690,10 +849,22 @@ pub fn analyze(
             tiles_completed: completed,
             message,
         });
+        progress(AnalysisProgress::SheetFinished {
+            page_id: page.id.clone(),
+            page_name: page.name.clone(),
+            state: state.into(),
+            tables: tables
+                .iter()
+                .filter(|table| table.page_id == page.id)
+                .count(),
+            tiles_completed: completed,
+            tiles_total: chunks.len(),
+        });
     }
     if cancel.load(Ordering::Relaxed) {
         bail!("Analysis cancelled");
     }
+    progress(AnalysisProgress::BuildingHeaders);
     for t in &mut tables {
         if let Some(grid) = document
             .pages
@@ -704,8 +875,13 @@ pub fn analyze(
             t.headers = header_nodes(grid, t);
         }
     }
-    progress("Profiling all source values and generating ERD candidates".into());
+    progress(AnalysisProgress::HeadersReady);
+    progress(AnalysisProgress::GeneratingSchema);
     let schema = schema::infer_schema(&document, &tables);
+    progress(AnalysisProgress::SchemaReady {
+        entities: schema.entities.len(),
+        relationships: schema.relationships.len(),
+    });
     Ok(Analysis {
         version: "0.1.0".into(),
         document,
@@ -753,6 +929,7 @@ mod tests {
             blocks: vec![],
         };
         let text = prompt(&page, &grid, grid.bounds()).unwrap();
+        assert!(text.contains(ANALYSIS_REQUEST));
         assert!(text.contains("123"));
         assert!(!text.contains("A very long installed font name"));
         assert!(text.len() < 60_000);

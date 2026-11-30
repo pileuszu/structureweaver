@@ -33,16 +33,51 @@ pub struct ChatModelConfig<'a> {
 #[derive(Default)]
 pub struct ChatActions {
     pub refresh_models: bool,
-    pub analyze: bool,
+    pub run_skill: Option<crate::skills::SkillId>,
     pub cancel: bool,
 }
 
 type AttachmentResults = Vec<Result<Attachment, String>>;
 
+const MAX_PROGRESS_STEPS: usize = 8;
+
+struct AnalysisActivity {
+    message_index: usize,
+    steps: Vec<crate::skills::SkillProgress>,
+    omitted_steps: usize,
+}
+
+impl AnalysisActivity {
+    fn content(&self, running: bool) -> String {
+        let mut text = if running {
+            format!(
+                "{} 스킬을 실행하고 있어요.",
+                crate::skills::WORKBOOK_ANALYSIS.name
+            )
+        } else {
+            format!("{} 스킬 실행 기록", crate::skills::WORKBOOK_ANALYSIS.name)
+        };
+        if self.omitted_steps > 0 {
+            text.push_str(&format!("\n앞선 진행 항목 {}개 생략", self.omitted_steps));
+        }
+        if self.steps.is_empty() {
+            text.push_str("\n로컬 모델에 연결을 요청했습니다.");
+        } else {
+            for step in &self.steps {
+                text.push_str("\n• ");
+                text.push_str(&step.message);
+            }
+        }
+        text
+    }
+}
+
 #[derive(Default)]
 pub struct ChatPanel {
     collapsed: bool,
     scope: Option<String>,
+    analysis_scope: Option<String>,
+    analysis_activity: Option<AnalysisActivity>,
     messages: Vec<ChatMessage>,
     draft: String,
     error: Option<String>,
@@ -55,9 +90,92 @@ pub struct ChatPanel {
     attachment_job: Option<mpsc::Receiver<AttachmentResults>>,
     attachment_error: Option<String>,
     conversation_pruned: bool,
+    scroll_to_latest: bool,
 }
 
 impl ChatPanel {
+    /// An analysis preset is a user turn, executed by the analysis worker rather than chat.
+    pub fn begin_analysis(&mut self, document: &Document) -> bool {
+        self.sync_document(Some(&document.id));
+        if self.pending.is_some() || self.analysis_scope.is_some() {
+            return false;
+        }
+        self.messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: crate::skills::WORKBOOK_ANALYSIS.preset.into(),
+            attachments: vec![],
+        });
+        let activity = AnalysisActivity {
+            message_index: self.messages.len(),
+            steps: vec![],
+            omitted_steps: 0,
+        };
+        self.messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: activity.content(true),
+            attachments: vec![],
+        });
+        self.analysis_activity = Some(activity);
+        self.analysis_scope = Some(document.id.clone());
+        self.error = None;
+        self.partial_context = false;
+        self.copied = None;
+        self.collapsed = false;
+        self.scroll_to_latest = true;
+        self.trim_conversation();
+        true
+    }
+
+    /// A stage updates its existing activity row instead of adding another chat message.
+    pub fn update_analysis_progress(&mut self, mut progress: crate::skills::SkillProgress) {
+        if self.analysis_scope.is_none() || self.analysis_scope != self.scope {
+            return;
+        }
+        let Some(activity) = &mut self.analysis_activity else {
+            return;
+        };
+        progress.message = clip(&progress.message, 300);
+        if let Some(step) = activity
+            .steps
+            .iter_mut()
+            .find(|step| step.key == progress.key)
+        {
+            step.message = progress.message;
+        } else {
+            activity.steps.push(progress);
+            if activity.steps.len() > MAX_PROGRESS_STEPS {
+                activity.steps.remove(0);
+                activity.omitted_steps += 1;
+            }
+        }
+        if let Some(message) = self.messages.get_mut(activity.message_index) {
+            message.content = activity.content(true);
+        }
+    }
+
+    /// Only an active request may receive a result; resets discard stale completions.
+    pub fn finish_analysis(&mut self, content: String) {
+        let Some(scope) = self.analysis_scope.take() else {
+            return;
+        };
+        if self.scope.as_deref() != Some(scope.as_str()) {
+            self.analysis_activity = None;
+            return;
+        }
+        if let Some(activity) = self.analysis_activity.take()
+            && let Some(message) = self.messages.get_mut(activity.message_index)
+        {
+            message.content = activity.content(false);
+        }
+        self.messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content,
+            attachments: vec![],
+        });
+        self.scroll_to_latest = true;
+        self.trim_conversation();
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -111,7 +229,7 @@ impl ChatPanel {
                     if panel_icons::panel_button(ui, true, false).clicked() { self.collapsed = true; }
                     panel_icons::title(ui, "에이전트 대화");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if panel_icons::icon_button(ui, Icon::NewChat, "새 대화").clicked() {
+                        if ui.add_enabled_ui(!analyzing, |ui| panel_icons::icon_button(ui, Icon::NewChat, "새 대화")).inner.clicked() {
                             self.reset(); self.focus_composer = true;
                         }
                     });
@@ -174,9 +292,11 @@ impl ChatPanel {
                                         actions.cancel = analysis_button(ui, if cancelling { "취소 요청 중…" } else { "분석 취소" }, !cancelling, false).clicked();
                                     } else if document.is_some() {
                                         ui.add_space(14.0);
-                                        actions.analyze = analysis_button(ui, if analysis.is_some() { "전체 시트 다시 분석" } else { "전체 시트 분석 시작" },
-                                            !refreshing && !model.trim().is_empty(), false)
-                                            .on_hover_text("모든 시트를 분석해 테이블과 ERD를 생성합니다.").clicked();
+                                        if analysis_button(ui, if analysis.is_some() { "전체 시트 다시 분석" } else { "전체 시트 분석 시작" },
+                                            !refreshing && self.pending.is_none() && self.analysis_scope.is_none() && !model.trim().is_empty(), false)
+                                            .on_hover_text("모든 시트를 분석해 테이블과 ERD를 생성합니다.").clicked() {
+                                            actions.run_skill = Some(crate::skills::WORKBOOK_ANALYSIS.id);
+                                        }
                                     }
                                 });
                             });
@@ -206,21 +326,27 @@ impl ChatPanel {
                                     ui.add_space(10.0);
                                     ui.add(egui::Label::new(RichText::new(error).size(12.0).color(WARM)).wrap());
                                     if self.messages.last().is_some_and(|m| m.role == ChatRole::User) {
-                                        retry = ui.add_enabled(self.pending.is_none() && !model.trim().is_empty(), egui::Button::new("다시 시도")).clicked();
+                                        retry = ui.add_enabled(!analyzing && self.pending.is_none() && !model.trim().is_empty(), egui::Button::new("다시 시도")).clicked();
                                     }
                                 }
                                 if analyzing {
                                     ui.add_space(10.0);
                                     ui.horizontal(|ui| {
                                         ui.spinner();
-                                        ui.label(RichText::new(if cancelling { "분석 취소를 기다리고 있어요." } else { "전체 시트 분석 중…" }).size(12.0).color(MUTED));
+                                        ui.label(RichText::new(if cancelling { "분석 취소를 기다리고 있어요." } else { "스킬 실행 중…" }).size(12.0).color(MUTED));
                                     });
                                     actions.cancel = analysis_button(ui, if cancelling { "취소 요청 중…" } else { "분석 취소" }, !cancelling, true).clicked();
                                 } else if document.is_some() {
                                     ui.add_space(10.0);
-                                    actions.analyze = analysis_button(ui, if analysis.is_some() { "전체 시트 다시 분석" } else { "전체 시트 분석 시작" },
-                                        !refreshing && !model.trim().is_empty(), true)
-                                        .on_hover_text("모든 시트를 분석해 테이블과 ERD를 생성합니다.").clicked();
+                                    if analysis_button(ui, if analysis.is_some() { "전체 시트 다시 분석" } else { "전체 시트 분석 시작" },
+                                        !refreshing && self.pending.is_none() && self.analysis_scope.is_none() && !model.trim().is_empty(), true)
+                                        .on_hover_text("모든 시트를 분석해 테이블과 ERD를 생성합니다.").clicked() {
+                                        actions.run_skill = Some(crate::skills::WORKBOOK_ANALYSIS.id);
+                                    }
+                                }
+                                if self.scroll_to_latest {
+                                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                                    self.scroll_to_latest = false;
                                 }
                             });
                         });
@@ -260,7 +386,7 @@ impl ChatPanel {
                                 .desired_width(f32::INFINITY))).inner;
                         if self.focus_composer { input.request_focus(); self.focus_composer = false; }
                         let shortcut = input.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-                        let can_send = self.pending.is_none() && self.attachment_job.is_none()
+                        let can_send = !analyzing && self.analysis_scope.is_none() && self.pending.is_none() && self.attachment_job.is_none()
                             && !model.trim().is_empty() && (!self.draft.trim().is_empty() || !self.attachments.is_empty());
                         send = shortcut && can_send;
                         ui.add_space(8.0);
@@ -385,6 +511,8 @@ impl ChatPanel {
     fn reset(&mut self) {
         // Dropping this receiver prevents an older document's answer appearing later.
         self.pending = None;
+        self.analysis_scope = None;
+        self.analysis_activity = None;
         self.request_config = None;
         self.messages.clear();
         self.draft.clear();
@@ -395,6 +523,7 @@ impl ChatPanel {
         self.error = None;
         self.partial_context = false;
         self.copied = None;
+        self.scroll_to_latest = false;
     }
 
     fn trim_conversation(&mut self) {
@@ -406,6 +535,13 @@ impl ChatPanel {
             .sum();
         while self.messages.len() > 100 || image_bytes > 24 * 1024 * 1024 {
             let removed = self.messages.remove(0);
+            if let Some(activity) = &mut self.analysis_activity {
+                if let Some(index) = activity.message_index.checked_sub(1) {
+                    activity.message_index = index;
+                } else {
+                    self.analysis_activity = None;
+                }
+            }
             image_bytes -= removed
                 .attachments
                 .iter()
@@ -456,12 +592,30 @@ impl ChatPanel {
             .unwrap_or_default();
         let context = document_context(document, analysis, question);
         self.error = None;
-        let history = recent_history(&self.messages);
+        // A completed skill has an activity record followed by its result.
+        // Send the result as the assistant turn; omitting UI progress is not lost evidence.
+        let context_messages: Vec<_> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(index, message)| {
+                !(message.role == ChatRole::Assistant
+                    && self
+                        .messages
+                        .get(index + 1)
+                        .is_some_and(|next| next.role == ChatRole::Assistant))
+            })
+            .map(|(_, message)| message.clone())
+            .collect();
+        let history = recent_history(&context_messages);
         self.partial_context = context.partial
             || self.conversation_pruned
-            || history.len() < self.messages.len()
+            || history.len() < context_messages.len()
             || history.iter().map(|m| m.content.len()).sum::<usize>()
-                < self.messages.iter().map(|m| m.content.len()).sum::<usize>()
+                < context_messages
+                    .iter()
+                    .map(|m| m.content.len())
+                    .sum::<usize>()
             || history
                 .iter()
                 .flat_map(|m| &m.attachments)
@@ -955,6 +1109,189 @@ fn document_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn analysis_document() -> Document {
+        serde_json::from_str::<Analysis>(include_str!(
+            "../docs/verification/live-demo/analysis.json"
+        ))
+        .unwrap()
+        .document
+    }
+
+    #[test]
+    fn analysis_preset_records_one_user_turn_without_consuming_composer() {
+        use crate::chat_attachments::AttachmentContent;
+        let document = analysis_document();
+        let mut panel = ChatPanel::default();
+        panel.sync_document(Some(&document.id));
+        panel.draft = "분석 다음에 물어볼 질문".into();
+        panel.attachments.push(Attachment {
+            name: "notes.txt".into(),
+            content: AttachmentContent::Text("아직 보내지 않은 첨부".into()),
+            truncated: false,
+        });
+        panel.collapsed = true;
+        panel.error = Some("이전 요청 오류".into());
+
+        assert!(panel.begin_analysis(&document));
+        assert!(
+            !panel.begin_analysis(&document),
+            "one active worker gets one user turn"
+        );
+        assert_eq!(panel.messages.len(), 2);
+        assert_eq!(panel.messages[0].role, ChatRole::User);
+        assert_eq!(
+            panel.messages[0].content,
+            crate::skills::WORKBOOK_ANALYSIS.preset
+        );
+        assert!(panel.messages[0].attachments.is_empty());
+        assert_eq!(panel.messages[1].role, ChatRole::Assistant);
+        assert_eq!(panel.draft, "분석 다음에 물어볼 질문");
+        assert_eq!(panel.attachments.len(), 1);
+        assert_eq!(panel.attachments[0].name, "notes.txt");
+        assert!(
+            panel.pending.is_none(),
+            "the preset must not send a second chat request"
+        );
+        assert!(panel.error.is_none());
+        assert!(!panel.collapsed);
+    }
+
+    #[test]
+    fn analysis_results_are_assistant_turns_and_ignore_duplicate_or_reset_completions() {
+        let document = analysis_document();
+        let mut panel = ChatPanel::default();
+        assert!(panel.begin_analysis(&document));
+        panel.sync_document(Some(&document.id));
+        panel.finish_analysis("테이블 2개와 ERD 초안을 만들었습니다.".into());
+        panel.finish_analysis("중복 완료".into());
+        assert_eq!(panel.messages.len(), 3);
+        assert!(panel.messages[1].content.contains("스킬 실행 기록"));
+        assert!(!panel.messages[1].content.contains("실행하고 있어요"));
+        assert_eq!(panel.messages[2].role, ChatRole::Assistant);
+        assert_eq!(
+            panel.messages[2].content,
+            "테이블 2개와 ERD 초안을 만들었습니다."
+        );
+
+        assert!(panel.begin_analysis(&document));
+        panel.finish_analysis("분석을 취소했습니다.".into());
+        assert_eq!(panel.messages.len(), 6);
+        assert_eq!(panel.messages[5].content, "분석을 취소했습니다.");
+        assert_eq!(panel.messages[5].role, ChatRole::Assistant);
+        assert!(panel.messages[4].content.contains("스킬 실행 기록"));
+
+        assert!(panel.begin_analysis(&document));
+        panel.reset();
+        panel.finish_analysis("새 대화 이전의 결과".into());
+        assert!(panel.messages.is_empty());
+
+        assert!(panel.begin_analysis(&document));
+        panel.sync_document(Some("another-document"));
+        panel.finish_analysis("다른 문서의 결과".into());
+        assert!(panel.messages.is_empty());
+    }
+
+    #[test]
+    fn analysis_preset_waits_for_pending_chat_without_changing_its_history() {
+        let document = analysis_document();
+        let mut panel = ChatPanel::default();
+        panel.sync_document(Some(&document.id));
+        panel.messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: "기존 질문".into(),
+            attachments: vec![],
+        });
+        let (tx, rx) = mpsc::channel();
+        panel.pending = Some(rx);
+        assert!(!panel.begin_analysis(&document));
+        assert_eq!(panel.messages.len(), 1);
+        assert!(panel.analysis_scope.is_none());
+        tx.send(Ok("기존 답변".into())).unwrap();
+        panel.poll();
+        assert!(panel.begin_analysis(&document));
+        assert_eq!(panel.messages.len(), 4);
+        assert_eq!(panel.messages[1].content, "기존 답변");
+        assert_eq!(panel.messages[2].role, ChatRole::User);
+    }
+
+    #[test]
+    fn skill_progress_coalesces_stages_in_order_and_bounds_long_runs() {
+        let document = analysis_document();
+        let mut panel = ChatPanel::default();
+        assert!(panel.begin_analysis(&document));
+        for (key, message) in [
+            ("connection", "로컬 모델 연결 완료"),
+            ("sheet-a", "매출 시트 1/10 영역 분석"),
+            ("sheet-a", "매출 시트 2/10 영역 분석"),
+            ("sheet-b", "고객 시트 분석 시작"),
+        ] {
+            panel.update_analysis_progress(crate::skills::SkillProgress {
+                key: key.into(),
+                message: message.into(),
+            });
+        }
+        assert_eq!(panel.messages.len(), 2, "tile updates must not spam chat");
+        let text = &panel.messages[1].content;
+        assert!(!text.contains("1/10"));
+        assert!(text.contains("2/10"));
+        assert!(text.find("연결 완료").unwrap() < text.find("매출 시트").unwrap());
+        assert!(text.find("매출 시트").unwrap() < text.find("고객 시트").unwrap());
+        for n in 0..20 {
+            panel.update_analysis_progress(crate::skills::SkillProgress {
+                key: format!("extra-{n}"),
+                message: format!("시트 {n} 분석"),
+            });
+        }
+        let activity = panel.analysis_activity.as_ref().unwrap();
+        assert_eq!(activity.steps.len(), MAX_PROGRESS_STEPS);
+        assert_eq!(activity.omitted_steps, 15);
+        assert!(
+            panel.messages[1]
+                .content
+                .contains("앞선 진행 항목 15개 생략")
+        );
+        let last_progress = panel.messages[1].content.clone();
+        panel.finish_analysis("일부 시트를 확인하지 못했습니다.".into());
+        let finished = panel.messages[1].content.clone();
+        assert!(finished.contains("스킬 실행 기록"));
+        assert!(finished.contains("시트 19 분석"));
+        assert_ne!(last_progress, finished);
+        panel.update_analysis_progress(crate::skills::SkillProgress {
+            key: "late".into(),
+            message: "종료 이후의 오래된 이벤트".into(),
+        });
+        assert_eq!(panel.messages[1].content, finished);
+        assert_eq!(panel.messages.len(), 3);
+    }
+
+    #[test]
+    fn history_trimming_keeps_progress_bound_to_the_current_activity() {
+        let document = analysis_document();
+        let mut panel = ChatPanel::default();
+        panel.sync_document(Some(&document.id));
+        panel.messages = (0..100)
+            .map(|index| ChatMessage {
+                role: ChatRole::Assistant,
+                content: format!("이전 대화 {index}"),
+                attachments: vec![],
+            })
+            .collect();
+        assert!(panel.begin_analysis(&document));
+        assert_eq!(panel.messages.len(), 100);
+        assert_eq!(panel.analysis_activity.as_ref().unwrap().message_index, 99);
+        panel.update_analysis_progress(crate::skills::SkillProgress {
+            key: "current-sheet".into(),
+            message: "현재 문서 시트를 분석하고 있어요.".into(),
+        });
+        assert_eq!(panel.messages[0].content, "이전 대화 2");
+        assert_eq!(panel.messages[98].role, ChatRole::User);
+        assert!(panel.messages[99].content.contains("현재 문서 시트"));
+        panel.finish_analysis("분석 결과".into());
+        assert_eq!(panel.messages.len(), 100);
+        assert!(panel.messages[98].content.contains("현재 문서 시트"));
+        assert_eq!(panel.messages[99].content, "분석 결과");
+    }
 
     #[test]
     fn context_is_bounded_source_only_and_does_not_mutate_the_document() {

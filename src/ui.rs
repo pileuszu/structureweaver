@@ -1,10 +1,10 @@
 //! Desktop presentation only: analysis and file I/O run on a worker thread.
 use crate::{
-    analysis,
     domain::*,
     export, ingest,
     llama::{LlamaClient, LlamaConfig},
     panel_icons::{self, Icon},
+    skills::{self, SkillId, SkillProgress},
 };
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Stroke, Vec2};
 use std::{
@@ -84,7 +84,7 @@ fn run_with_initial(initial: Option<Analysis>, source: Option<PathBuf>) -> anyho
 enum Event {
     Loaded(PathBuf, Document),
     Models(Vec<String>),
-    Progress(String),
+    Progress(SkillProgress),
     Finished(Analysis),
     Exported(PathBuf),
     Error(String),
@@ -117,9 +117,9 @@ struct Desktop {
     cancel: Arc<AtomicBool>,
     busy: bool,
     analyzing: bool,
+    status_in_chat: bool,
     status: String,
     error: Option<String>,
-    log: Vec<String>,
     view: View,
     selected_page: usize,
     selected_entity: Option<String>,
@@ -213,9 +213,9 @@ impl Desktop {
             cancel: Arc::new(AtomicBool::new(false)),
             busy: false,
             analyzing: false,
+            status_in_chat: false,
             status: "엑셀 파일을 열어 분석을 시작하세요.".into(),
             error: None,
-            log: vec![],
             view: View::Diagram,
             selected_page: 0,
             selected_entity: None,
@@ -250,6 +250,7 @@ impl Desktop {
         if self.busy {
             return;
         }
+        self.status_in_chat = false;
         self.status = "통합 문서의 모든 시트를 읽고 있습니다…".into();
         self.worker(ctx, move |tx| {
             let event = match ingest::read_document(&path) {
@@ -269,6 +270,7 @@ impl Desktop {
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
+        self.status_in_chat = false;
         self.connected = false;
         self.status = "로컬 Llama에 연결하고 있습니다…".into();
         let config = self.config();
@@ -281,21 +283,29 @@ impl Desktop {
         });
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start_skill(&mut self, ctx: &egui::Context, skill: SkillId) {
+        if self.busy || self.model.trim().is_empty() {
+            return;
+        }
         let Some(document) = self.document.clone() else {
             return;
         };
+        if !self.chat.begin_analysis(&document) {
+            return;
+        }
         let config = self.config();
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();
         self.analyzing = true;
+        self.status_in_chat = true;
         self.result = None;
         self.selected_entity = None;
-        self.log.clear();
         self.status = "문서 구조 분석을 시작합니다…".into();
+        ctx.request_repaint();
         self.worker(ctx, move |tx| {
             let progress_tx = tx.clone();
-            let outcome = analysis::analyze(
+            let outcome = skills::execute(
+                skill,
                 document,
                 config,
                 move |message| {
@@ -319,6 +329,7 @@ impl Desktop {
             .set_title("분석 결과 · Mermaid ERD · SQL 초안 저장")
             .pick_folder()
         {
+            self.status_in_chat = false;
             self.status = "분석 결과를 내보내고 있습니다…".into();
             self.worker(ctx, move |tx| {
                 let event = match export::write_outputs(&result, &directory) {
@@ -331,6 +342,9 @@ impl Desktop {
     }
 
     fn accept_result(&mut self, result: Analysis) {
+        if self.analyzing {
+            self.chat.finish_analysis(analysis_summary(&result));
+        }
         self.sheet_view.invalidate();
         let incomplete = result
             .pages
@@ -366,8 +380,7 @@ impl Desktop {
         for event in events {
             match event {
                 Event::Progress(message) => {
-                    self.status = message.clone();
-                    self.log.push(message);
+                    self.chat.update_analysis_progress(message);
                 }
                 Event::Loaded(path, document) => {
                     self.sheet_view.invalidate();
@@ -382,7 +395,6 @@ impl Desktop {
                     self.selected_entity = None;
                     self.inspect_row = 1;
                     self.inspect_col = 1;
-                    self.log.clear();
                     self.busy = false;
                 }
                 Event::Models(models) => {
@@ -405,6 +417,13 @@ impl Desktop {
                     self.busy = false;
                 }
                 Event::Error(message) => {
+                    if self.analyzing {
+                        self.chat.finish_analysis(if self.cancel.load(Ordering::Relaxed) {
+                            "분석을 취소했습니다. 다시 시작하려면 전체 시트 분석 시작을 눌러 주세요.".into()
+                        } else {
+                            format!("분석을 완료하지 못했습니다.\n{message}")
+                        });
+                    }
                     self.error = Some(message);
                     self.status = "작업을 완료하지 못했습니다. 아래 내용을 확인하세요.".into();
                     self.busy = false;
@@ -1408,40 +1427,42 @@ impl eframe::App for Desktop {
         if let Some(path) = dropped {
             self.load(ctx, path);
         }
-        egui::TopBottomPanel::bottom("status")
-            .frame(
-                egui::Frame::NONE
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(13, 6)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if self.busy {
-                        ui.spinner();
-                    } else {
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(
-                            rect.center(),
-                            2.5,
-                            if self.error.is_some() { WARM } else { ACCENT },
-                        );
+        if !self.status_in_chat {
+            egui::TopBottomPanel::bottom("status")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(PANEL)
+                        .inner_margin(egui::Margin::symmetric(13, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if self.busy {
+                            ui.spinner();
+                        } else {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                rect.center(),
+                                2.5,
+                                if self.error.is_some() { WARM } else { ACCENT },
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(RichText::new(&self.status).size(11.5).color(MUTED))
+                                .truncate(),
+                        )
+                        .on_hover_text(&self.status);
+                    });
+                    if let Some(error) = &self.error {
+                        egui::ScrollArea::vertical()
+                            .id_salt("status-error")
+                            .max_height(70.0)
+                            .show(ui, |ui| {
+                                ui.colored_label(Color32::from_rgb(183, 45, 28), error);
+                            });
                     }
-                    ui.add(
-                        egui::Label::new(RichText::new(&self.status).size(11.5).color(MUTED))
-                            .truncate(),
-                    )
-                    .on_hover_text(&self.status);
                 });
-                if let Some(error) = &self.error {
-                    egui::ScrollArea::vertical()
-                        .id_salt("status-error")
-                        .max_height(70.0)
-                        .show(ui, |ui| {
-                            ui.colored_label(Color32::from_rgb(183, 45, 28), error);
-                        });
-                }
-            });
+        }
         self.toolrail(ctx);
         if self.view == View::Settings {
             self.settings_sidebar(ctx);
@@ -1465,12 +1486,15 @@ impl eframe::App for Desktop {
         if chat_actions.refresh_models && !self.busy {
             self.connect(ctx);
         }
-        if chat_actions.analyze {
-            self.start(ctx);
+        if let Some(skill) = chat_actions.run_skill {
+            self.start_skill(ctx, skill);
         }
         if chat_actions.cancel {
             self.cancel.store(true, Ordering::Relaxed);
-            self.status = "취소를 요청했습니다. 현재 Llama 응답을 기다립니다 (최대 180초).".into();
+            self.chat.update_analysis_progress(SkillProgress {
+                key: "cancellation".into(),
+                message: "취소를 요청했습니다. 현재 모델 응답이 끝나면 중단합니다.".into(),
+            });
         }
         let source_canvas = self.view == View::Structure
             && self
@@ -1511,6 +1535,32 @@ impl eframe::App for Desktop {
                 }
             });
     }
+}
+
+fn analysis_summary(result: &Analysis) -> String {
+    let incomplete = result
+        .pages
+        .iter()
+        .filter(|page| !matches!(page.state.as_str(), "complete" | "empty"))
+        .count();
+    let mut summary = format!(
+        "분석 결과를 정리했습니다.\n시트 {}개 · 테이블 {}개 · 엔터티 {}개 · 관계 후보 {}개",
+        result.document.pages.len(),
+        result.tables.len(),
+        result.schema.entities.len(),
+        result.schema.relationships.len(),
+    );
+    if incomplete > 0 {
+        summary.push_str(&format!(
+            "\n{incomplete}개 시트는 분석이 완전하지 않아 추가 검토가 필요합니다."
+        ));
+    }
+    summary.push_str(if result.schema.entities.is_empty() {
+        "\n표시할 ERD가 없습니다. 원본 시트와 분석 상태를 확인해 주세요."
+    } else {
+        "\n관계 화면에서 ERD 초안을 확인할 수 있습니다."
+    });
+    summary
 }
 
 fn semibold_family() -> egui::FontFamily {

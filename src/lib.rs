@@ -15,5 +15,6 @@ pub(crate) mod panel_icons;
 pub mod render;
 pub mod schema;
 mod sheet_view;
+pub mod skills;
 pub mod ui;
 mod xlsx_styles;
