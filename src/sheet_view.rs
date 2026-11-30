@@ -22,11 +22,207 @@ const POINT_SCALE: f32 = if cfg!(target_os = "macos") {
     96.0 / 72.0
 };
 
+const FORMULA_COLOR: Color32 = Color32::from_rgb(217, 70, 239);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionMode {
+    Hidden,
+    Tables,
+    Classification,
+    Both,
+}
+impl RegionMode {
+    fn tables(self) -> bool {
+        matches!(self, Self::Tables | Self::Both)
+    }
+    fn classification(self) -> bool {
+        matches!(self, Self::Classification | Self::Both)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionRole {
+    Table,
+    Title,
+    ColumnHeader,
+    RowHeader,
+    Data,
+}
+impl RegionRole {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Table => "테이블",
+            Self::Title => "제목",
+            Self::ColumnHeader => "열 헤더",
+            Self::RowHeader => "행 헤더",
+            Self::Data => "데이터",
+        }
+    }
+    fn color(self) -> Color32 {
+        match self {
+            Self::Table => GREEN,
+            Self::Title => Color32::from_rgb(124, 58, 237),
+            Self::ColumnHeader => Color32::from_rgb(37, 99, 235),
+            Self::RowHeader => Color32::from_rgb(217, 119, 6),
+            Self::Data => Color32::from_rgb(5, 150, 105),
+        }
+    }
+    fn fill(self) -> Color32 {
+        match self {
+            Self::Table => Color32::TRANSPARENT,
+            Self::Title => Color32::from_rgba_unmultiplied(124, 58, 237, 28),
+            Self::ColumnHeader => Color32::from_rgba_unmultiplied(59, 130, 246, 33),
+            Self::RowHeader => Color32::from_rgba_unmultiplied(245, 158, 11, 36),
+            Self::Data => Color32::from_rgba_unmultiplied(16, 185, 129, 26),
+        }
+    }
+}
+
+struct DisplayRegion<'a> {
+    bounds: Bounds,
+    role: RegionRole,
+    table_name: &'a str,
+}
+
+fn table_regions<'a>(tables: &[&'a Table], mode: RegionMode) -> Vec<DisplayRegion<'a>> {
+    let mut regions = Vec::new();
+    for table in tables {
+        if mode.tables() && table.bounds.valid() {
+            regions.push(DisplayRegion {
+                bounds: table.bounds,
+                role: RegionRole::Table,
+                table_name: &table.name,
+            });
+        }
+        if mode.classification() {
+            for (bounds, role) in [
+                (table.title, RegionRole::Title),
+                (table.column_header, RegionRole::ColumnHeader),
+                (table.row_header, RegionRole::RowHeader),
+                (Some(table.data), RegionRole::Data),
+            ] {
+                if let Some(bounds) = bounds.filter(|bounds| bounds.valid()) {
+                    regions.push(DisplayRegion {
+                        bounds,
+                        role,
+                        table_name: &table.name,
+                    });
+                }
+            }
+        }
+    }
+    regions
+}
+
+fn cell_type_legend() -> [(&'static str, Color32); 6] {
+    [
+        ("문자", Color32::from_rgb(245, 158, 11)),
+        ("숫자", Color32::from_rgb(34, 197, 94)),
+        ("날짜", Color32::from_rgb(59, 130, 246)),
+        ("논리", Color32::from_rgb(139, 92, 246)),
+        ("오류", Color32::from_rgb(239, 68, 68)),
+        ("계산값 없음", Color32::from_rgb(100, 116, 139)),
+    ]
+}
+fn cell_type_color(cell: &Cell) -> Option<Color32> {
+    let index = match cell.kind {
+        CellKind::Text => 0,
+        CellKind::Number => 1,
+        CellKind::Date => 2,
+        CellKind::Boolean => 3,
+        CellKind::Error => 4,
+        CellKind::Empty if cell.formula.is_some() => 5,
+        CellKind::Empty => return None,
+    };
+    cell.has_content().then_some(cell_type_legend()[index].1)
+}
+fn cell_type_label(cell: &Cell) -> &'static str {
+    match cell.kind {
+        CellKind::Text => "문자",
+        CellKind::Number => "숫자",
+        CellKind::Date => "날짜",
+        CellKind::Boolean => "논리",
+        CellKind::Error => "오류",
+        CellKind::Empty if cell.formula.is_some() => "계산값 없음",
+        CellKind::Empty => "빈 셀",
+    }
+}
+fn paint_cell_type(p: &egui::Painter, cell: &Cell, rect: Rect, z: f32) {
+    if let Some(color) = cell_type_color(cell) {
+        p.rect_filled(
+            rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 54),
+        );
+        p.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(
+                z.max(0.5),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 215),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if cell.formula.is_some() && rect.width() > 4.0 * z && rect.height() > 4.0 * z {
+        p.rect_stroke(
+            rect.shrink(2.0 * z),
+            0.0,
+            Stroke::new(
+                (2.0 * z).max(1.0),
+                Color32::from_rgba_unmultiplied(
+                    FORMULA_COLOR.r(),
+                    FORMULA_COLOR.g(),
+                    FORMULA_COLOR.b(),
+                    235,
+                ),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Fixed-size legend rows never contribute intrinsic text width to the sidebar.
+fn legend_rows(ui: &mut egui::Ui, entries: &[(&str, Color32)]) {
+    let width = ui.available_width().max(1.0);
+    let column_width = width / 2.0;
+    let rows = entries.len().div_ceil(2);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, rows as f32 * 20.0), Sense::hover());
+    for (index, (label, color)) in entries.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            rect.min + Vec2::new((index % 2) as f32 * column_width, (index / 2) as f32 * 20.0),
+            Vec2::new(column_width, 20.0),
+        );
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(cell));
+        painter.circle_filled(cell.left_center() + Vec2::new(4.0, 0.0), 3.0, *color);
+        if column_width <= 14.0 {
+            continue;
+        }
+        let text_rect = Rect::from_min_max(cell.min + Vec2::new(14.0, 0.0), cell.max);
+        let mut label_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        label_ui.set_clip_rect(ui.clip_rect().intersect(text_rect));
+        label_ui.add(
+            egui::Label::new(
+                RichText::new(*label)
+                    .size(11.5)
+                    .color(Color32::from_rgb(91, 107, 130)),
+            )
+            .truncate()
+            .halign(Align::LEFT),
+        );
+    }
+}
+
 pub struct SheetView {
     page: String,
     zoom: f32,
     show_hidden: bool,
-    show_regions: bool,
+    cell_types: bool,
+    regions: RegionMode,
     cells: HashMap<(u32, u32), usize>,
     rows: Axis,
     cols: Axis,
@@ -49,7 +245,8 @@ impl SheetView {
             page: String::new(),
             zoom: 1.0,
             show_hidden: false,
-            show_regions: false,
+            cell_types: false,
+            regions: RegionMode::Hidden,
             cells: HashMap::new(),
             rows: Axis::default(),
             cols: Axis::default(),
@@ -63,17 +260,78 @@ impl SheetView {
         }
     }
 
-    /// Worksheet commands live in the workspace panel, leaving the canvas edge-to-edge.
-    pub fn controls(
+    /// Overlay controls belong in the file panel; worksheet commands use the canvas menu.
+    pub fn display_options(&mut self, ui: &mut egui::Ui, tables: &[&Table]) {
+        ui.checkbox(
+            &mut self.cell_types,
+            RichText::new("셀 타입 색상").size(13.0),
+        )
+        .on_hover_text("저장된 셀 값의 타입입니다. 분석된 제목·헤더·값 영역과는 별개입니다.");
+        if self.cell_types {
+            ui.add_space(4.0);
+            let mut entries = cell_type_legend().to_vec();
+            entries.push(("수식 테두리", FORMULA_COLOR));
+            legend_rows(ui, &entries);
+        }
+        ui.add_space(8.0);
+        let mut show_tables = self.regions.tables();
+        let mut show_classification = self.regions.classification();
+        ui.add_enabled(
+            !tables.is_empty(),
+            egui::Checkbox::new(&mut show_tables, RichText::new("테이블 영역").size(13.0)),
+        );
+        ui.add_space(8.0);
+        ui.add_enabled(
+            !tables.is_empty(),
+            egui::Checkbox::new(
+                &mut show_classification,
+                RichText::new("영역 분류").size(13.0),
+            ),
+        );
+        self.regions = match (show_tables, show_classification) {
+            (false, false) => RegionMode::Hidden,
+            (true, false) => RegionMode::Tables,
+            (false, true) => RegionMode::Classification,
+            (true, true) => RegionMode::Both,
+        };
+        ui.add_space(4.0);
+        if tables.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("분석 후 경계 상자를 표시할 수 있어요.")
+                        .size(11.5)
+                        .color(Color32::from_rgb(91, 107, 130)),
+                )
+                .wrap(),
+            );
+        } else if self.regions != RegionMode::Hidden {
+            let mut entries = Vec::new();
+            if show_tables {
+                entries.push(("테이블", GREEN));
+            }
+            if show_classification {
+                for role in [
+                    RegionRole::Title,
+                    RegionRole::ColumnHeader,
+                    RegionRole::RowHeader,
+                    RegionRole::Data,
+                ] {
+                    entries.push((role.label(), role.color()));
+                }
+            }
+            legend_rows(ui, &entries);
+        }
+    }
+
+    /// Contextual worksheet commands leave the canvas edge-to-edge.
+    fn controls(
         &mut self,
         ui: &mut egui::Ui,
         page_key: &str,
         grid: &Grid,
         selection: (&mut u32, &mut u32),
-        tables: &[&Table],
     ) {
-        // The panel precedes the canvas in the frame. Wait for show() to prepare
-        // a newly selected sheet rather than using the previous sheet's axes/fonts.
+        // The canvas prepares the selected sheet before opening its contextual commands.
         let ready = self.page == page_key;
         let (selected_row, selected_col) = selection;
         ui.add_enabled_ui(ready, |ui| {
@@ -162,10 +420,7 @@ impl SheetView {
                 if ui.small_button("100%").clicked() {
                     self.zoom = 1.0;
                 }
-                if !grid.hidden_rows.is_empty()
-                    || !grid.hidden_cols.is_empty()
-                    || !tables.is_empty()
-                {
+                if !grid.hidden_rows.is_empty() || !grid.hidden_cols.is_empty() {
                     ui.menu_button("보기", |ui| {
                         if !grid.hidden_rows.is_empty() || !grid.hidden_cols.is_empty() {
                             if ui
@@ -189,31 +444,6 @@ impl SheetView {
                             {
                                 self.show_hidden = false;
                                 self.rebuild_axes(grid);
-                                ui.close_menu();
-                            }
-                        }
-                        if !tables.is_empty() {
-                            if !grid.hidden_rows.is_empty() || !grid.hidden_cols.is_empty() {
-                                ui.separator();
-                            }
-                            if ui
-                                .add_enabled(
-                                    !self.show_regions,
-                                    egui::Button::new("분석 영역 표시"),
-                                )
-                                .clicked()
-                            {
-                                self.show_regions = true;
-                                ui.close_menu();
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.show_regions,
-                                    egui::Button::new("분석 영역 지우기"),
-                                )
-                                .clicked()
-                            {
-                                self.show_regions = false;
                                 ui.close_menu();
                             }
                         }
@@ -393,8 +623,8 @@ impl SheetView {
             right: *selected_col,
         });
         if grid.layout.chart_sheet {
-            let (rect, _) =
-                ui.allocate_exact_size(ui.available_size().max(Vec2::splat(1.0)), Sense::hover());
+            let (rect, response) =
+                ui.allocate_exact_size(ui.available_size().max(Vec2::splat(1.0)), Sense::click());
             let painter = ui.painter_at(rect);
             for object in &grid.layout.drawings {
                 self.drawings
@@ -402,8 +632,12 @@ impl SheetView {
                         self.fonts.family(&drawing_text_style(run))
                     });
             }
+            response.context_menu(|ui| {
+                self.controls(ui, page_key, grid, (&mut *selected_row, &mut *selected_col));
+            });
             return;
         }
+        let regions = table_regions(tables, self.regions);
         let available_height = ui.available_height().max(1.0);
         let z = self.zoom;
         let full = Vec2::new(
@@ -434,7 +668,6 @@ impl SheetView {
             ));
             self.scroll_to_selection = false;
         }
-        let mut clicked = None;
         scroll.show_viewport(ui, |ui, viewport| {
             let (canvas, response) =
                 ui.allocate_exact_size(full.max(ui.available_size()), Sense::click());
@@ -551,35 +784,28 @@ impl SheetView {
                         paint_conditional_visuals(&p, rect, appearance, z);
                     }
                 }
-                for b in &items {
-                    let rect = self.cell_rect(*b, origin, z);
-                    self.paint_cell_text(&p, grid, *b, rect, origin, z);
-                }
-                if self.show_regions {
-                    for table in tables {
-                        for (b, c) in [
-                            (Some(table.bounds), GREEN),
-                            (table.column_header, Color32::from_rgb(113, 78, 190)),
-                            (table.row_header, Color32::from_rgb(185, 123, 32)),
-                        ] {
-                            if let Some(b) = b.filter(|b| b.overlaps(bounds)) {
-                                p.rect_stroke(
-                                    self.cell_rect(b, origin, z).shrink(1.0),
-                                    0.0,
-                                    Stroke::new(1.5_f32, c),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
+                if self.cell_types {
+                    for b in &items {
+                        if let Some(cell) = self
+                            .cells
+                            .get(&(b.top, b.left))
+                            .and_then(|&i| grid.cells.get(i))
+                        {
+                            paint_cell_type(&p, cell, self.cell_rect(*b, origin, z), z);
                         }
                     }
                 }
-                if selected_bounds.overlaps(bounds) {
-                    p.rect_stroke(
-                        self.cell_rect(selected_bounds, origin, z),
-                        0.0,
-                        Stroke::new(2.0_f32, GREEN),
-                        egui::StrokeKind::Inside,
-                    );
+                for region in &regions {
+                    if region.bounds.overlaps(bounds) {
+                        let rect = self.cell_rect(region.bounds, origin, z);
+                        if rect.is_positive() {
+                            p.rect_filled(rect, 0.0, region.role.fill());
+                        }
+                    }
+                }
+                for b in &items {
+                    let rect = self.cell_rect(*b, origin, z);
+                    self.paint_cell_text(&p, grid, *b, rect, origin, z);
                 }
                 for object in &grid.layout.drawings {
                     let rect = self.drawing_rect(&object.anchor, origin, z);
@@ -593,6 +819,27 @@ impl SheetView {
                         });
                     }
                 }
+                for region in &regions {
+                    if region.bounds.overlaps(bounds) {
+                        let rect = self.cell_rect(region.bounds, origin, z).shrink(1.0);
+                        if rect.is_positive() {
+                            p.rect_stroke(
+                                rect,
+                                0.0,
+                                Stroke::new(2.0_f32, region.role.color()),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+                if selected_bounds.overlaps(bounds) {
+                    p.rect_stroke(
+                        self.cell_rect(selected_bounds, origin, z),
+                        0.0,
+                        Stroke::new(2.0_f32, GREEN),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
             self.paint_headers(
                 &painter,
@@ -605,7 +852,7 @@ impl SheetView {
                 *selected_row,
                 *selected_col,
             );
-            if response.clicked()
+            if (response.clicked() || response.secondary_clicked())
                 && let Some(pos) = response.interact_pointer_pos()
                 && pos.x > body.left()
                 && pos.y > body.top()
@@ -620,7 +867,11 @@ impl SheetView {
                 } else {
                     pos.y - (canvas.top() + HEADER_H)
                 };
-                clicked = Some((self.rows.at(y / z), self.cols.at(x / z)));
+                let row = self.rows.at(y / z);
+                let col = self.cols.at(x / z);
+                let merged = merge_at(grid, row, col);
+                *selected_row = merged.map_or(row, |b| b.top);
+                *selected_col = merged.map_or(col, |b| b.left);
             }
             if response.hovered()
                 && let Some(pos) = response.hover_pos()
@@ -646,23 +897,49 @@ impl SheetView {
                     right: col,
                 });
                 if let Some(cell) = self.cell(grid, b.top, b.left) {
+                    let classification = regions
+                        .iter()
+                        .filter(|r| r.bounds.contains(b.top, b.left))
+                        .map(|r| {
+                            format!(
+                                "\n{} · {} {}:{}",
+                                r.table_name,
+                                r.role.label(),
+                                address(r.bounds.top, r.bounds.left),
+                                address(r.bounds.bottom, r.bounds.right)
+                            )
+                        })
+                        .collect::<String>();
+                    let cell_type = if self.cell_types {
+                        format!(
+                            "\n셀 타입: {}{}",
+                            cell_type_label(cell),
+                            if cell.formula.is_some() {
+                                " · 수식"
+                            } else {
+                                ""
+                            }
+                        )
+                    } else {
+                        String::new()
+                    };
                     response.clone().on_hover_text(format!(
-                        "{}\n{}{}",
+                        "{}\n{}{}{}{}",
                         address(b.top, b.left),
                         number_format::display_value(cell, grid.layout.date1904),
                         cell.formula
                             .as_ref()
                             .map(|f| format!("\n={f}"))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        cell_type,
+                        classification,
                     ));
                 }
             }
+            response.context_menu(|ui| {
+                self.controls(ui, page_key, grid, (&mut *selected_row, &mut *selected_col));
+            });
         });
-        if let Some((row, col)) = clicked {
-            let b = merge_at(grid, row, col);
-            *selected_row = b.map(|b| b.top).unwrap_or(row);
-            *selected_col = b.map(|b| b.left).unwrap_or(col);
-        }
         self.previous_selection = (*selected_row, *selected_col);
     }
 
@@ -1855,5 +2132,163 @@ mod tests {
             Some([Pos2::new(0.0, 50.0), Pos2::new(100.0, 50.0)])
         );
         assert!(clipped_line([Pos2::new(-3.0, -3.0), Pos2::new(-1.0, -1.0)], clip).is_none());
+    }
+    #[test]
+    fn cell_type_overlay_uses_cached_types_and_marks_uncached_formulas_separately() {
+        let mut cell = Cell {
+            value: "42".into(),
+            kind: CellKind::Number,
+            formula: Some("SUM(A1:A2)".into()),
+            ..Default::default()
+        };
+        assert_eq!(cell_type_color(&cell), Some(Color32::from_rgb(34, 197, 94)));
+        cell.kind = CellKind::Text;
+        assert_eq!(
+            cell_type_color(&cell),
+            Some(Color32::from_rgb(245, 158, 11))
+        );
+        cell.kind = CellKind::Date;
+        assert_eq!(
+            cell_type_color(&cell),
+            Some(Color32::from_rgb(59, 130, 246))
+        );
+        cell.kind = CellKind::Boolean;
+        assert_eq!(
+            cell_type_color(&cell),
+            Some(Color32::from_rgb(139, 92, 246))
+        );
+        cell.kind = CellKind::Error;
+        assert_eq!(cell_type_color(&cell), Some(Color32::from_rgb(239, 68, 68)));
+        cell.kind = CellKind::Empty;
+        cell.value.clear();
+        assert_eq!(
+            cell_type_color(&cell),
+            Some(Color32::from_rgb(100, 116, 139))
+        );
+        cell.formula = None;
+        assert_eq!(cell_type_color(&cell), None);
+    }
+
+    #[test]
+    fn classification_boxes_preserve_all_provided_roles_and_source_coordinates() {
+        let full = Bounds {
+            top: 1,
+            left: 1,
+            bottom: 10,
+            right: 4,
+        };
+        let title = Bounds {
+            top: 1,
+            left: 1,
+            bottom: 1,
+            right: 4,
+        };
+        let column = Bounds {
+            top: 2,
+            left: 2,
+            bottom: 2,
+            right: 4,
+        };
+        let row = Bounds {
+            top: 3,
+            left: 1,
+            bottom: 10,
+            right: 1,
+        };
+        let data = Bounds {
+            top: 3,
+            left: 2,
+            bottom: 10,
+            right: 4,
+        };
+        let mut table = Table {
+            id: "t".into(),
+            name: "매출".into(),
+            page_id: "p".into(),
+            bounds: full,
+            title: Some(title),
+            column_header: Some(column),
+            row_header: Some(row),
+            data,
+            orientation: "matrix".into(),
+            headers: vec![],
+            evidence: String::new(),
+        };
+        let before = serde_json::to_value(&table).unwrap();
+        let boxes = table_regions(&[&table], RegionMode::Both);
+        assert_eq!(
+            boxes.iter().map(|r| (r.role, r.bounds)).collect::<Vec<_>>(),
+            vec![
+                (RegionRole::Table, full),
+                (RegionRole::Title, title),
+                (RegionRole::ColumnHeader, column),
+                (RegionRole::RowHeader, row),
+                (RegionRole::Data, data)
+            ]
+        );
+        assert_eq!(table_regions(&[&table], RegionMode::Tables).len(), 1);
+        assert_eq!(
+            table_regions(&[&table], RegionMode::Classification).len(),
+            4
+        );
+        assert!(table_regions(&[&table], RegionMode::Hidden).is_empty());
+        assert_eq!(serde_json::to_value(&table).unwrap(), before);
+        table.title = None;
+        table.column_header = Some(Bounds { top: 0, ..column });
+        assert_eq!(
+            table_regions(&[&table], RegionMode::Classification)
+                .iter()
+                .map(|r| r.role)
+                .collect::<Vec<_>>(),
+            vec![RegionRole::RowHeader, RegionRole::Data]
+        );
+    }
+
+    #[test]
+    fn overlay_painting_keeps_formula_value_formatting_and_merged_bounds_read_only() {
+        let cell = Cell {
+            row: 2,
+            col: 3,
+            value: "99".into(),
+            kind: CellKind::Number,
+            formula: Some("A1+1".into()),
+            style: CellStyle {
+                fill: Some("112233".into()),
+                font_color: Some("ABCDEF".into()),
+                bold: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let grid = Grid {
+            rows: 3,
+            cols: 4,
+            cells: vec![cell.clone()],
+            merges: vec![Bounds {
+                top: 2,
+                left: 3,
+                bottom: 3,
+                right: 4,
+            }],
+            ..Default::default()
+        };
+        let before = serde_json::to_value(&grid).unwrap();
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            paint_cell_type(
+                &painter,
+                &grid.cells[0],
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 40.0)),
+                1.0,
+            );
+        });
+        assert_eq!(
+            output.shapes.len(),
+            3,
+            "type fill, type border, and formula border"
+        );
+        assert_eq!(serde_json::to_value(&grid).unwrap(), before);
+        assert_eq!(merge_at(&grid, 3, 4), Some(grid.merges[0]));
     }
 }

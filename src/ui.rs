@@ -122,7 +122,6 @@ struct Desktop {
     log: Vec<String>,
     view: View,
     selected_page: usize,
-    selected_table: Option<String>,
     selected_entity: Option<String>,
     inspect_row: u32,
     inspect_col: u32,
@@ -219,7 +218,6 @@ impl Desktop {
             log: vec![],
             view: View::Diagram,
             selected_page: 0,
-            selected_table: None,
             selected_entity: None,
             inspect_row: 1,
             inspect_col: 1,
@@ -292,7 +290,6 @@ impl Desktop {
         let cancel = self.cancel.clone();
         self.analyzing = true;
         self.result = None;
-        self.selected_table = None;
         self.selected_entity = None;
         self.log.clear();
         self.status = "문서 구조 분석을 시작합니다…".into();
@@ -346,7 +343,6 @@ impl Desktop {
             result.schema.entities.len(),
             incomplete
         );
-        self.selected_table = result.tables.first().map(|t| t.id.clone());
         self.selected_entity = result.schema.entities.first().map(|e| e.id.clone());
         self.model = result.model.clone();
         self.document = Some(result.document.clone());
@@ -383,7 +379,6 @@ impl Desktop {
                     self.document = Some(document);
                     self.result = None;
                     self.selected_page = 0;
-                    self.selected_table = None;
                     self.selected_entity = None;
                     self.inspect_row = 1;
                     self.inspect_col = 1;
@@ -794,15 +789,6 @@ impl Desktop {
                                                 self.selected_page = index;
                                                 self.inspect_row = 1;
                                                 self.inspect_col = 1;
-                                                self.selected_table = self
-                                                    .result
-                                                    .as_ref()
-                                                    .and_then(|r| {
-                                                        r.tables
-                                                            .iter()
-                                                            .find(|t| t.page_id == page.id)
-                                                    })
-                                                    .map(|t| t.id.clone());
                                                 self.view = View::Structure;
                                             }
                                             response.on_hover_text(&page.name);
@@ -810,147 +796,42 @@ impl Desktop {
                                     });
                             }
                             if self.view == View::Structure {
-                                self.source_tools(ui);
+                                self.source_display_options(ui);
                             }
                         });
                     });
             });
     }
 
-    fn source_tools(&mut self, ui: &mut egui::Ui) {
-        let Some(document) = self.document.as_ref() else {
-            return;
-        };
-        let Some(page) = document.pages.get(self.selected_page) else {
+    fn source_display_options(&mut self, ui: &mut egui::Ui) {
+        let Some(page) = self
+            .document
+            .as_ref()
+            .and_then(|document| document.pages.get(self.selected_page))
+        else {
             return;
         };
         let Some(grid) = &page.grid else {
             return;
         };
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(10.0);
-        eyebrow(ui, "시트 도구", MUTED);
-        if page.hidden {
-            ui.label(
-                RichText::new("숨김 시트 · 분석에 포함됨")
-                    .size(11.5)
-                    .color(WARM),
-            );
+        if grid.layout.chart_sheet {
+            return;
         }
-        ui.add_space(6.0);
         let tables: Vec<_> = self
             .result
             .as_ref()
-            .map(|r| r.tables.iter().filter(|t| t.page_id == page.id).collect())
+            .map(|result| {
+                result
+                    .tables
+                    .iter()
+                    .filter(|table| table.page_id == page.id)
+                    .collect()
+            })
             .unwrap_or_default();
-        if !tables.is_empty() {
-            ui.menu_button(
-                format!("분석한 구조 · {}개 테이블", tables.len()),
-                |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for table in &tables {
-                            let selected = self.selected_table.as_ref() == Some(&table.id);
-                            let label = RichText::new(&table.name).family(if selected {
-                                semibold_family()
-                            } else {
-                                egui::FontFamily::Proportional
-                            });
-                            if ui
-                                .add(
-                                    egui::Button::new(if selected {
-                                        label.underline()
-                                    } else {
-                                        label
-                                    })
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                self.selected_table = Some(table.id.clone());
-                            }
-                        }
-                    });
-                    if let Some(table) = tables
-                        .iter()
-                        .find(|t| Some(&t.id) == self.selected_table.as_ref())
-                    {
-                        egui::ScrollArea::vertical()
-                            .id_salt("source-analysis-details")
-                            .max_height(155.0)
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    for (name, bounds) in [
-                                        ("테이블", Some(table.bounds)),
-                                        ("제목", table.title),
-                                        ("열 헤더", table.column_header),
-                                        ("행 헤더", table.row_header),
-                                        ("값", Some(table.data)),
-                                    ] {
-                                        if let Some(bounds) = bounds {
-                                            ui.label(format!("{name} {}", range_name(bounds)));
-                                        }
-                                    }
-                                });
-                                ui.menu_button(
-                                    format!("헤더 계층 · {}개 노드", table.headers.len()),
-                                    |ui| {
-                                        for header in &table.headers {
-                                            let parent = header
-                                                .parent_id
-                                                .as_ref()
-                                                .and_then(|id| {
-                                                    table.headers.iter().find(|h| &h.id == id)
-                                                })
-                                                .map(|h| h.label.as_str())
-                                                .unwrap_or("root");
-                                            ui.label(format!(
-                                                "{}  {} → {}  [{}]",
-                                                header.axis,
-                                                parent,
-                                                header.label,
-                                                range_name(header.bounds)
-                                            ));
-                                        }
-                                    },
-                                );
-                            });
-                    }
-                },
-            );
-        }
-
-        self.sheet_view.controls(
-            ui,
-            &format!("{}:{}", document.id, page.id),
-            grid,
-            (&mut self.inspect_row, &mut self.inspect_col),
-            &tables,
-        );
-        if let Some(result) = &self.result {
-            let incomplete = result
-                .pages
-                .iter()
-                .filter(|page| !matches!(page.state.as_str(), "complete" | "empty"))
-                .count();
-            if incomplete > 0 {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!("검토가 필요한 시트 {incomplete}개"))
-                        .size(12.0)
-                        .color(WARM),
-                )
-                .on_hover_text(
-                    result
-                        .pages
-                        .iter()
-                        .filter(|page| !matches!(page.state.as_str(), "complete" | "empty"))
-                        .map(|page| format!("{}: {}", page.page_name, page.message))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-            }
-        }
+        ui.add_space(12.0);
+        eyebrow(ui, "표시 옵션", MUTED);
+        ui.add_space(8.0);
+        self.sheet_view.display_options(ui, &tables);
     }
 
     fn structure(&mut self, ui: &mut egui::Ui) {
@@ -1688,25 +1569,6 @@ fn cardinality_label(value: &str) -> &str {
         "many_to_many" => "N : M",
         _ => value,
     }
-}
-fn column_name(mut column: u32) -> String {
-    let mut letters = Vec::new();
-    while column > 0 {
-        column -= 1;
-        letters.push((b'A' + (column % 26) as u8) as char);
-        column /= 26;
-    }
-    letters.iter().rev().collect()
-}
-fn cell_name(row: u32, column: u32) -> String {
-    format!("{}{row}", column_name(column))
-}
-fn range_name(bounds: Bounds) -> String {
-    format!(
-        "{}:{}",
-        cell_name(bounds.top, bounds.left),
-        cell_name(bounds.bottom, bounds.right)
-    )
 }
 fn truncate(value: &str, len: usize) -> String {
     if value.chars().count() <= len {

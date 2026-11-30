@@ -119,22 +119,9 @@ impl ChatPanel {
                 if self.collapsed { return; }
                 if let Some(document) = document {
                     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let action_width = if analyzing { 72.0 } else { 84.0 };
-                            let file_width = (ui.available_width() - action_width - 8.0).max(30.0);
-                            ui.add_sized([file_width,28.0], egui::Label::new(RichText::new(&document.name).size(12.5)
-                                .family(egui::FontFamily::Name("Pretendard SemiBold".into())).color(TEXT))
-                                .truncate()).on_hover_text(&document.name);
-                            if analyzing {
-                                actions.cancel = ui.add_enabled(!cancelling, egui::Button::new("분석 취소").frame(false)
-                                    .min_size(Vec2::new(action_width,28.0))).clicked();
-                            } else {
-                                actions.analyze = ui.add_enabled(!refreshing && !model.trim().is_empty(), egui::Button::new(
-                                    RichText::new("전체 시트 분석").size(12.0).color(ACCENT)).frame(false)
-                                    .min_size(Vec2::new(action_width,28.0)))
-                                    .on_hover_text("모든 시트를 분석해 테이블과 ERD를 생성합니다.").clicked();
-                            }
-                        });
+                        ui.add_sized([ui.available_width(),28.0], egui::Label::new(RichText::new(&document.name).size(12.5)
+                            .family(egui::FontFamily::Name("Pretendard SemiBold".into())).color(TEXT))
+                            .truncate()).on_hover_text(&document.name);
                     });
                 }
 
@@ -155,25 +142,50 @@ impl ChatPanel {
                 ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), body_height),
                     egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_min_height(body_height);
-                    if self.messages.is_empty() && self.error.is_none() {
-                        let help = if document.is_some() { "시트 구조나 테이블 관계를 물어보세요." }
-                            else { "파일을 첨부하거나 문서를 열어 질문해 보세요." };
+                    if self.messages.is_empty() && (self.error.is_none() || analyzing) {
+                        let help = if analyzing {
+                            if cancelling { "현재 요청을 마친 뒤 분석을 중단합니다." }
+                            else { "모든 시트에서 표와 관계를 확인하고 있습니다." }
+                        } else if document.is_some() { "시트 구조나 테이블 관계를 물어보세요." }
+                        else { "파일을 첨부하거나 문서를 열어 질문해 보세요." };
                         let help_height = ui.painter().layout(help.into(), FontId::proportional(13.0), MUTED,
                             (ui.available_width() - 28.0).max(1.0)).size().y;
-                        ui.add_space(((body_height - 26.0 - help_height) / 2.0).max(0.0));
-                        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 0)).show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("문서와 대화하세요").size(14.0).line_height(Some(20.0))
-                                    .family(egui::FontFamily::Name("Pretendard SemiBold".into())).color(TEXT));
-                                ui.add_space(6.0);
-                                ui.add(egui::Label::new(RichText::new(help).size(13.0).color(MUTED)).wrap());
+                        let action_height = if analyzing || document.is_some() { 48.0 } else { 0.0 };
+                        let progress_height = if analyzing { 30.0 } else { 0.0 };
+                        let block_height = 26.0 + help_height + action_height + progress_height;
+                        egui::ScrollArea::vertical().id_salt("agent-empty")
+                            .max_height(body_height).min_scrolled_height(1.0).auto_shrink([false, false])
+                            .show(ui, |ui| {
+                            ui.add_space(((body_height - block_height) / 2.0).max(0.0));
+                            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 0)).show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    if analyzing {
+                                        ui.add(egui::Spinner::new().size(20.0));
+                                        ui.add_space(10.0);
+                                    }
+                                    ui.label(RichText::new(if analyzing { "전체 시트를 분석하고 있어요" } else { "문서와 대화하세요" })
+                                        .size(14.0).line_height(Some(20.0))
+                                        .family(egui::FontFamily::Name("Pretendard SemiBold".into())).color(TEXT));
+                                    ui.add_space(6.0);
+                                    ui.add(egui::Label::new(RichText::new(help).size(13.0).color(MUTED)).wrap());
+                                    if analyzing {
+                                        ui.add_space(14.0);
+                                        actions.cancel = analysis_button(ui, if cancelling { "취소 요청 중…" } else { "분석 취소" }, !cancelling, false).clicked();
+                                    } else if document.is_some() {
+                                        ui.add_space(14.0);
+                                        actions.analyze = analysis_button(ui, if analysis.is_some() { "전체 시트 다시 분석" } else { "전체 시트 분석 시작" },
+                                            !refreshing && !model.trim().is_empty(), false)
+                                            .on_hover_text("모든 시트를 분석해 테이블과 ERD를 생성합니다.").clicked();
+                                    }
+                                });
                             });
                         });
                     } else {
                         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             egui::ScrollArea::vertical().id_salt("agent-messages")
-                                .max_height((body_height - 16.0).max(1.0)).auto_shrink([false, false])
+                                .max_height((body_height - 16.0).max(1.0)).min_scrolled_height(1.0).auto_shrink([false, false])
                                 .stick_to_bottom(true).show(ui, |ui| {
                                 for (index, message) in self.messages.iter().enumerate() {
                                     let copied = self.copied.is_some_and(|(i, _)| i == index);
@@ -196,6 +208,19 @@ impl ChatPanel {
                                     if self.messages.last().is_some_and(|m| m.role == ChatRole::User) {
                                         retry = ui.add_enabled(self.pending.is_none() && !model.trim().is_empty(), egui::Button::new("다시 시도")).clicked();
                                     }
+                                }
+                                if analyzing {
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(RichText::new(if cancelling { "분석 취소를 기다리고 있어요." } else { "전체 시트 분석 중…" }).size(12.0).color(MUTED));
+                                    });
+                                    actions.cancel = analysis_button(ui, if cancelling { "취소 요청 중…" } else { "분석 취소" }, !cancelling, true).clicked();
+                                } else if document.is_some() {
+                                    ui.add_space(10.0);
+                                    actions.analyze = analysis_button(ui, if analysis.is_some() { "전체 시트 다시 분석" } else { "전체 시트 분석 시작" },
+                                        !refreshing && !model.trim().is_empty(), true)
+                                        .on_hover_text("모든 시트를 분석해 테이블과 ERD를 생성합니다.").clicked();
                                 }
                             });
                         });
@@ -504,6 +529,21 @@ fn attachment_chip(ui: &mut egui::Ui, attachment: &Attachment, removable: bool) 
             );
         });
     removed
+}
+
+fn analysis_button(ui: &mut egui::Ui, label: &str, enabled: bool, compact: bool) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            RichText::new(label)
+                .size(if compact { 12.0 } else { 13.0 })
+                .color(ACCENT),
+        )
+        .fill(Color32::WHITE)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(6.0)
+        .min_size(Vec2::new(0.0, if compact { 28.0 } else { 34.0 })),
+    )
 }
 
 fn model_selector(ui: &mut egui::Ui, selected: &mut String, models: &[String], width: f32) -> bool {
