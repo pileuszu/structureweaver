@@ -15,6 +15,12 @@ macOS 앱은 `dist/StructureWeaver.app`이며, `./scripts/package-dmg.sh`로 앱
 
 앱은 로컬 주소만 허용하며 문서를 클라우드로 업로드하지 않습니다. 분석 중 취소는 진행 중인 HTTP 요청이 종료되거나 타임아웃된 뒤 적용됩니다.
 
+## Windows 및 GitHub Release
+
+GitHub Release에는 Windows x64 ZIP과 Apple Silicon macOS DMG가 함께 제공됩니다. Windows에서는 ZIP을 풀고 `StructureWeaver.exe`를 실행하세요. 구조 분석에는 로컬 Llama API와 이미지 입력을 지원하는 모델이 필요합니다. Windows 빌드는 코드 서명되지 않았습니다.
+
+릴리스 워크플로는 Cargo 버전과 같은 `v` 태그에서 Windows와 macOS 각각 테스트·빌드한 후 두 패키지와 SHA256을 게시합니다. `workflow_dispatch`는 게시 없이 빌드 산출물만 검증합니다.
+
 ## 개발 / CLI
 
 Rust stable과 플랫폼 개발 도구(macOS Xcode Command Line Tools)가 필요합니다. 이 작업 환경에서는 `.tools`에 격리된 Rust를 설치했고 `scripts/cargo.sh`가 이를 우선 사용합니다. 일반 체크아웃에서는 설치된 `cargo`를 사용합니다.

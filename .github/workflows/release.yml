@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if (!$version) { throw 'Missing package version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw 'Tag does not match Cargo version' }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package Windows app
+        shell: pwsh
+        run: |
+          $dir = "StructureWeaver-$env:VERSION-windows-x64"
+          New-Item -ItemType Directory -Path "dist/$dir/licenses" -Force | Out-Null
+          Copy-Item target/release/structureweaver.exe "dist/$dir/StructureWeaver.exe"
+          Copy-Item assets/fonts/OFL.txt "dist/$dir/licenses/Pretendard-OFL.txt"
+          Copy-Item assets/icons/lucide/LICENSE "dist/$dir/licenses/Lucide-LICENSE.txt"
+          @'
+          StructureWeaver Windows x64
+          Run StructureWeaver.exe. Analysis requires Llama.app's local API and a vision model.
+          This build is unsigned.
+          '@ | Set-Content -Encoding utf8 "dist/$dir/README.txt"
+          Compress-Archive -Path "dist/$dir" -DestinationPath "dist/$dir.zip"
+          $hash = (Get-FileHash "dist/$dir.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $dir.zip" | Set-Content -Encoding ascii "dist/$dir.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check version
+        run: |
+          version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+      - run: cargo test --locked
+      - run: ./scripts/package-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            dist/*.dmg
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*.zip
+            artifacts/*.dmg
+            artifacts/*.sha256
+          fail_on_unmatched_files: true
