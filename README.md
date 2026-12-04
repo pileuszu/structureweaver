@@ -6,7 +6,7 @@ Excel의 모든 워크시트에서 표·행/열 헤더·값의 구조를 분석�
 
 macOS 앱은 `dist/StructureWeaver.app`이며, `./scripts/package-dmg.sh`로 앱과 `Applications` 바로가기가 들어 있는 설치용 DMG를 만듭니다. DMG를 열어 앱을 Applications로 끌어 놓으면 됩니다. Excel 설치는 필요하지 않습니다. 구조 분석에는 Llama에서 이미지 입력이 가능한 모델과 로컬 API 서버를 준비합니다.
 
-현재 Apple Silicon 빌드의 파일명은 `StructureWeaver-0.1.8-macos-arm64.dmg`이며 macOS 12 이상을 대상으로 합니다. 스크립트는 실제 바이너리의 버전·아키텍처·최소 OS를 패키지에 기록하고 SHA256 파일도 생성합니다. 기본 빌드는 개인 테스트용 ad hoc 서명이며 Apple 공증은 포함하지 않습니다. 외부 배포용 Developer ID 서명은 `STRUCTUREWEAVER_SIGNING_IDENTITY`로 지정할 수 있고, 공증은 별도로 진행해야 합니다. [Apple 배포 안내](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+현재 Apple Silicon 빌드의 파일명은 `StructureWeaver-0.1.9-macos-arm64.dmg`이며 macOS 12 이상을 대상으로 합니다. 스크립트는 실제 바이너리의 버전·아키텍처·최소 OS를 패키지에 기록하고 SHA256 파일도 생성합니다. 기본 빌드는 개인 테스트용 ad hoc 서명이며 Apple 공증은 포함하지 않습니다. 외부 배포용 Developer ID 서명은 `STRUCTUREWEAVER_SIGNING_IDENTITY`로 지정할 수 있고, 공증은 별도로 진행해야 합니다. [Apple 배포 안내](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
 1. 왼쪽 사이드 탭 맨 아래의 **설정 아이콘**(또는 `⌘,`)에서 `http://127.0.0.1:9931/v1` 서버 연결을 확인하고 비전 모델을 선택합니다.
 2. **파일 추가하기**로 `.xlsx` 또는 `.xlsm` 파일을 열거나 창에 끌어 놓습니다. 숨김·빈 시트도 목록에 표시됩니다.
